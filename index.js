@@ -31,6 +31,15 @@ const QUOTA_CACHE_MS = 60_000
 const CHECKIN_TICK_MS = 5 * 60_000
 const STARTUP_DELAY_MS = 6_000
 
+const processAlive = (pid) => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
 export const name = NS
 export const inject = ['llm', 'webServer']
 
@@ -337,6 +346,8 @@ export function apply(ctx, config = {}) {
       })
     }
     const runtime = readRuntime()
+    const runtimePid = Number(runtime?.pid)
+    const clientRunning = Number.isInteger(runtimePid) && runtimePid > 0 && processAlive(runtimePid)
     const clientExe = findClientExe(current.clientExe)
     return {
       ok: true,
@@ -357,8 +368,8 @@ export function apply(ctx, config = {}) {
         cliExists: clientCliPath() !== '' && fs.existsSync(clientCliPath()),
         exe: clientExe,
         exeExists: clientExe !== '',
-        running: runtime !== undefined,
-        pid: runtime?.pid ?? null,
+        running: clientRunning,
+        pid: clientRunning ? runtimePid : null,
       },
       bridgeError: quotaError,
     }
