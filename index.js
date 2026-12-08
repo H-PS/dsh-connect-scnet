@@ -415,6 +415,11 @@ export function apply(ctx, config = {}) {
   })
 
   const route = async (req, res) => {
+    const remote = req.socket?.remoteAddress
+    if (typeof remote === 'string' && remote !== '' && !/^(127\.|::1$|::ffff:127\.)/.test(remote)) {
+      json(res, 403, { ok: false, error: 'SCNet 插件接口只允许本机访问' })
+      return
+    }
     const url = new URL(req.url ?? '/', 'http://localhost')
     const suffix = url.pathname.slice(BASE_PATH.length) || '/'
     if (req.method === 'GET' && suffix === '/status') {
