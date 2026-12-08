@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "SCNet 超算互联网",
+    "description": "把超算互联网（SCNet）的 OpenAI 兼容模型接入 DSH，并每天自动领取 3000 万 SCNet-Max Tokens。"
+  }
+}

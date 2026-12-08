@@ -1,0 +1,13 @@
+# Register the SCNet provider. The plugin reads the installed SCNet client's
+# existing sign-in and claims the daily 30M-token client activity.
+- insert:
+    - id: dsh-connect-scnet
+      name: 'dsh-connect-scnet'
+      config:
+        autoCheckin: true
+        checkinMode: client
+        # Minutes between background check-in attempts. A successful claim for
+        # the local day stops further attempts until tomorrow.
+        checkinRetryMinutes: 30
+        # Launch the SCNet client when a check-in or quota refresh needs it.
+        autoLaunchClient: true

@@ -1,0 +1,146 @@
+# dsh-connect-scnet
+
+把 **超算互联网（SCNet）** 的 OpenAI 兼容模型接入 DeepSeek Harness（DSH），并在每天首次启动时自动领取 **3000 万 SCNet-Max Tokens**。
+
+插件参考了 [bbingz/scnet-auth](https://github.com/bbingz/scnet-auth) 的“控制台 Cookie + Token”思路，但主路径改为复用本机 **SCNet 桌面客户端** 的登录态：不保存账号密码，不破解浏览器 Cookie，直接调用客户端自己的签到 store。
+
+## 功能
+
+- `scnet` provider：OpenAI Chat Completions 协议，支持流式输出、reasoning_content、工具调用、用量统计。
+- 模型目录：从 `https://api.scnet.cn/api/llm/v1/models` 动态读取，失败时回退内置列表。
+- 每日签到：默认定时检查（每 5 分钟一次，进程内节流），每天 0 点后自动领取 `8pL1aTrZ` 活动的 3000 万 Tokens。
+- 签到方式：
+  - `client`（默认）：通过 SCNet 客户端 CLI 拿到 CDP，调用渲染层 Pinia 的 `activity-benefits.claim()`，完全复用官方客户端逻辑。
+  - `cookie`：使用控制台 Cookie + JWT 直接调用 `/acx` 接口，客户端没开也能签到。
+  - `off`：关闭自动签到，仍可手动点。
+- 额度看板：展示 SCNet-Max 可用额度、各模型资源、账号、客户端运行状态、今日签到状态。
+- API Key 自动导入：从客户端 CDP 捕获会话，读取控制台里已有的 `sk-` key，不需要手工找。
+- 设置卡片：DSH 设置 → SCNet；同时注册插件详情页卡片。
+
+## 环境要求
+
+- Windows（SCNet 桌面客户端目前只有 Windows 版）。
+- DSH 0.2.x。
+- Node.js 22.19+ 或 24+（DSH 自带运行时即可）。
+- 已安装并登录 SCNet 桌面客户端（默认路径 `D:\scn\scnet-client\计算服务.exe`，可在插件高级设置里改）。
+
+## 安装
+
+```powershell
+dsh plugin --profile desktop add "link:E:/work/dsh-connect-scnet"
+```
+
+然后把包名加入 desktop profile 的 `dsh.profile.bundles`（如果安装器没有自动加入）：
+
+```json
+"bundles": [
+  "...",
+  "dsh-connect-scnet"
+]
+```
+
+重启 DSH 后，打开 **设置 → SCNet**。
+
+## 首次使用
+
+1. 确保 SCNet 客户端已登录，并至少运行过一次。
+2. 打开 DSH 设置 → SCNet，点 **自动获取**。插件会：
+   - 启动/连接 SCNet 客户端；
+   - 通过 CDP 捕获控制台 Cookie 与 JWT；
+   - 调用控制台 API 找到可用的 `sk-` key；
+   - 写入 `C:\Users\<你>\.dsh\.scnet-connect.json`。
+3. 点 **立即签到**。如果当天已经领过，会显示“今日已签到”。
+4. 在 DSH 模型选择器里选择 `SCNet-Max` 或其它 SCNet 模型。
+
+> 每日 3000 万 Tokens 只适用于 `SCNet-Max`，领取后 7 天内有效。其它模型使用账号本身的资源额度。
+
+## 配置
+
+配置文件：`%USERPROFILE%\.dsh\.scnet-connect.json`
+状态文件：`%USERPROFILE%\.dsh\.scnet-connect-state.json`
+
+主要字段：
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `apiKey` | 空 | SCNet `sk-` key；设置卡片只显示掩码 |
+| `baseUrl` | `https://api.scnet.cn/api/llm/v1` | OpenAI 兼容端点 |
+| `preferredModel` | `SCNet-Max` | 看板主卡片展示的模型 |
+| `autoCheckin` | `true` | 每天自动签到 |
+| `checkinMode` | `client` | `client` / `cookie` / `off` |
+| `checkinRetryMinutes` | `30` | 失败后重试间隔（分钟） |
+| `autoLaunchClient` | `true` | 需要时自动启动 SCNet 客户端 |
+| `clientExe` | 空 | 自定义客户端路径 |
+| `consoleCookie` | 空 | 控制台 Cookie（`cookie` 模式用） |
+| `consoleToken` | 空 | 控制台 JWT；为空时读客户端的 `accessToken` |
+| `models` | `[]` | 手工覆盖模型目录 |
+| `hiddenModels` | `[]` | 从选择器隐藏的模型 |
+| `contextWindow` | `1048576` | 上下文窗口 |
+| `maxTokens` | `8192` | 默认最大输出 |
+
+## 工作原理
+
+### 签到
+
+客户端模式下，插件执行：
+
+```text
+scnet attach --target installed
+  → CDP ws://127.0.0.1:9644/...
+  → Runtime.evaluate
+  → Pinia store `activity-benefits`
+  → store.refresh()
+  → store.claim(activity)
+```
+
+只针对活动 `8pL1aTrZ`（“客户端每日领取Token活动”），不会误领其它活动。
+
+Cookie 模式直接调用：
+
+```text
+POST https://www.scnet.cn/acx/market/coupon/redeem-status
+POST https://www.scnet.cn/acx/market/coupon/claim-and-redeem
+```
+
+请求同时带 `Cookie` 和 `Token` 头，两者缺一不可。
+
+### 模型调用
+
+`scnet` provider 实现 DSH 的 `LlmAdapter` 协议：
+
+- `GET /models` 拉目录；
+- `POST /chat/completions` 流式请求；
+- 把 `reasoning_content` → `reasoning-delta`；
+- 把 `content` → `text-delta`；
+- 把 `tool_calls` 按 `index` 聚合成 `tool-call` block；
+- 把最终 usage chunk 转成 DSH `usage`；
+- 把 `finish_reason` 转成 `stop` / `max-tokens` / `tool-calls`。
+
+## 故障排查
+
+| 现象 | 处理 |
+| --- | --- |
+| 设置页提示“未找到 SCNet 客户端 CLI” | 确认客户端安装路径；在高级设置里填写 `计算服务.exe` 的完整路径 |
+| 自动获取 Key 失败 | 先手动打开 SCNet 客户端并确认已登录；再点“自动获取” |
+| 签到提示“未找到每日 Token 活动” | 客户端活动可能已下线或账号不符合条件；打开客户端首页确认活动入口 |
+| 签到提示 Cookie 失效 | 点“自动获取”重新捕获会话；或切到 `client` 模式 |
+| 模型 402 | 该模型额度耗尽；切到 `SCNet-Max` 使用每日签到额度 |
+| 模型列表为空 | 检查 API Key 是否有效；插件会回退内置列表 |
+
+## 安全说明
+
+- 不保存 SCNet 账号密码。
+- API Key 只写入用户目录下的配置文件，状态接口只返回掩码。
+- 控制台 Cookie/JWT 仅在本机内存与用户配置文件里使用，不上传。
+- 插件不修改 SCNet 客户端文件，只通过其官方 CLI 和渲染层 store 操作。
+
+## 开发
+
+```powershell
+npm test
+node scripts/probe.mjs
+node scripts/probe.mjs bridge
+node scripts/probe.mjs adapter
+```
+
+`scripts/probe.mjs` 不会执行领取动作，只读状态；需要真实 API Key 时可设 `SCNET_API_KEY`。
