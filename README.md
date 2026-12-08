@@ -50,7 +50,7 @@ dsh plugin --profile desktop add "link:E:/work/dsh-connect-scnet"
    - 调用控制台 API 找到可用的 `sk-` key；
    - 写入 `C:\Users\<你>\.dsh\.scnet-connect.json`。
 3. 点 **立即签到**。如果当天已经领过，会显示“今日已签到”。
-4. 在 DSH 模型选择器里选择 `SCNet-Max` 或其它 SCNet 模型。
+4. 在 DSH 模型选择器里打开“模型”子菜单，选择 **SCNet 超算互联网 → SCNet-Max**（或其它 SCNet 模型）。插件同时会在 DSH 的 **设置 → 模型** 页注册 `SCNet 超算互联网` 提供商，方便在 Agent 预设 / 子代理默认模型里选用。
 
 > 每日 3000 万 Tokens 只适用于 `SCNet-Max`，领取后 7 天内有效。其它模型使用账号本身的资源额度。
 

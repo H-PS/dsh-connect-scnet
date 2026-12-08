@@ -10,6 +10,8 @@
 
 import fs from 'node:fs'
 
+import Schema from '@deepseek-ai/schemastery'
+
 import { ScnetAdapter } from './lib/adapter.js'
 import { ScnetBridge, clientCliPath, findClientExe, readRuntime } from './lib/bridge.js'
 import { ScnetConsole } from './lib/console.js'
@@ -30,6 +32,22 @@ const BASE_PATH = `/plugins/${NS}`
 const QUOTA_CACHE_MS = 60_000
 const CHECKIN_TICK_MS = 5 * 60_000
 const STARTUP_DELAY_MS = 6_000
+
+/**
+ * The plugin schema gives the host a settings namespace. DSH's model picker
+ * joins its configurable-provider directory with these namespaces; without a
+ * schema the route stays dormant even while the adapter serves requests.
+ * Secrets deliberately stay out of this schema — the card keeps them in the
+ * user-only JSON file and never renders them through the generic form.
+ */
+export const Config = Schema.object({
+  autoCheckin: Schema.boolean().default(true).volatile().description('每天自动领取 SCNet 客户端的免费 Token 额度'),
+  checkinMode: Schema.union(['client', 'cookie', 'off']).default('client').description('签到通道：客户端 / 控制台 Cookie / 关闭'),
+  checkinRetryMinutes: Schema.number().min(5).max(720).step(5).default(30).description('客户端签到失败后的重试间隔（分钟）'),
+  autoLaunchClient: Schema.boolean().default(true).description('需要时自动启动 SCNet 客户端'),
+  clientExe: Schema.string().default('').description('SCNet 客户端可执行文件路径，留空自动探测'),
+  preferredModel: Schema.string().default('SCNet-Max').description('卡片和提供方默认展示的模型'),
+})
 
 const processAlive = (pid) => {
   try {
@@ -406,6 +424,12 @@ export function apply(ctx, config = {}) {
     quotaAt = 0
     return publicConfig(current)
   }
+
+  ctx.inject?.(['settings'], (settingsCtx) => {
+    const settings = settingsCtx?.settings
+    if (settings === undefined || typeof settings.configure !== 'function') return
+    ctx.effect(() => settings.configure({ auto: false }, ctx.fiber))
+  })
 
   ctx.effect(() => {
     const releaseAdapter = ctx.llm.registerAdapter(['scnet'], adapter)

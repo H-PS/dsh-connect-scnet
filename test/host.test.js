@@ -7,6 +7,13 @@ import test from 'node:test'
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-scnet-test-'))
 process.env.DSH_HOME = home
 
+test('Config schema makes the provider namespace visible to DSH', async () => {
+  const { Config } = await import('../index.js')
+  assert.equal(Config.type, 'object')
+  assert.equal(Config.dict.autoCheckin.meta.volatile, true)
+  assert.equal(Config({}).checkinMode, 'client')
+})
+
 test('plugin apply registers provider, route and disposes cleanly', async () => {
   const { apply } = await import('../index.js')
   const disposers = []
