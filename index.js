@@ -122,7 +122,7 @@ export function apply(ctx, config = {}) {
   const refreshQuota = async ({ force = false } = {}) => {
     if (!force && quota !== undefined && Date.now() - quotaAt < QUOTA_CACHE_MS) return quota
     try {
-      const raw = await getBridge().quota()
+      const raw = await getBridge().quota({ allowLaunch: current.consoleCookie === '' })
       quota = quotaSnapshot(raw)
       quotaAt = Date.now()
       state = saveState({ lastQuota: quota, lastQuotaAt: quotaAt, lastError: '' })
@@ -202,50 +202,58 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  const recordCheckin = (result) => {
+    const claimed = result?.daily?.claimed === true
+    state = saveState({
+      lastCheckinAt: Date.now(),
+      lastCheckinDay: claimed ? todayKey() : state.lastCheckinDay,
+      lastCheckinOk: claimed,
+      lastCheckinResult: result,
+      lastError: claimed ? '' : (result?.error ?? '签到未完成'),
+    })
+    return result
+  }
+
+  const clientCheckin = async ({ allowLaunch }) => {
+    const result = await getBridge().checkin({ allowLaunch })
+    return { ...result, ok: result?.daily?.claimed === true, mode: 'client' }
+  }
+
   const checkin = async () => {
     if (current.checkinMode === 'off') {
       return { ok: false, mode: 'off', error: '自动签到已关闭' }
     }
     if (current.checkinMode === 'client') {
+      let result
       try {
-        const result = await getBridge().checkin()
-        const claimed = result?.daily?.claimed === true
-        const normalized = { ...result, ok: claimed, mode: 'client' }
-        state = saveState({
-          lastCheckinAt: Date.now(),
-          lastCheckinDay: claimed ? todayKey() : state.lastCheckinDay,
-          lastCheckinOk: claimed,
-          lastCheckinResult: normalized,
-          lastError: claimed ? '' : (result?.error ?? '签到未完成'),
-        })
-        await refreshQuota({ force: true }).catch(() => {})
-        return normalized
-      } catch (error) {
-        if (current.consoleCookie !== '') {
-          const result = await cookieCheckin()
-          state = saveState({
-            lastCheckinAt: Date.now(),
-            lastCheckinDay: result.daily?.claimed === true ? todayKey() : state.lastCheckinDay,
-            lastCheckinOk: result.ok === true && result.daily?.claimed === true,
-            lastCheckinResult: result,
-            lastError: result.ok ? '' : (result.error ?? '签到未完成'),
-          })
-          await refreshQuota({ force: true }).catch(() => {})
-          return result
+        // If a console session exists, do not pay the desktop-client startup
+        // cost just to discover that the daily activity was already claimed.
+        result = await clientCheckin({ allowLaunch: current.consoleCookie === '' })
+      } catch (bridgeError) {
+        if (current.consoleCookie === '') {
+          rememberError(bridgeError)
+          throw bridgeError
         }
-        rememberError(error)
-        throw error
+        try {
+          result = await cookieCheckin()
+        } catch (cookieError) {
+          const message = cookieError instanceof Error ? cookieError.message : String(cookieError)
+          result = { ok: false, mode: 'cookie', error: message, results: [], daily: null }
+        }
+        if (result.ok !== true && current.autoLaunchClient) {
+          try {
+            result = await clientCheckin({ allowLaunch: true })
+          } catch (launchError) {
+            rememberError(launchError)
+          }
+        }
       }
+      recordCheckin(result)
+      void refreshQuota({ force: true }).catch(() => {})
+      return result
     }
-    const result = await cookieCheckin()
-    state = saveState({
-      lastCheckinAt: Date.now(),
-      lastCheckinDay: result.daily?.claimed === true ? todayKey() : state.lastCheckinDay,
-      lastCheckinOk: result.ok === true && result.daily?.claimed === true,
-      lastCheckinResult: result,
-      lastError: result.ok ? '' : (result.error ?? '签到未完成'),
-    })
-    await refreshQuota({ force: true }).catch(() => {})
+    const result = recordCheckin(await cookieCheckin())
+    void refreshQuota({ force: true }).catch(() => {})
     return result
   }
 
