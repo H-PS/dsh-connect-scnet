@@ -47,10 +47,10 @@ test('console requests fail clearly without a session', async () => {
 
 test('resolveAccountId falls back to the API-key list', async () => {
   const originalFetch = globalThis.fetch
-  globalThis.fetch = async () => jsonResponse({ records: [{ accountId: '2128074001725952002' }] })
+  globalThis.fetch = async () => jsonResponse({ records: [{ accountId: '1234567890123456789' }] })
   try {
     const client = new ScnetConsole({ consoleCookie: 'jsessionid=x; Token=y', consoleToken: 'eyJ.test' })
-    assert.equal(await client.resolveAccountId(), '2128074001725952002')
+    assert.equal(await client.resolveAccountId(), '1234567890123456789')
   } finally {
     globalThis.fetch = originalFetch
   }
