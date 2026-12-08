@@ -175,7 +175,7 @@ window.__ModuleLoader__.load({
         try {
           const result = await action()
           setNotice(success(result))
-          await load(true)
+          await load(false)
         } catch (actionError) {
           setError(actionError.message)
         } finally {
