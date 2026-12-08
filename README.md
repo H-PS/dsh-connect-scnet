@@ -27,6 +27,8 @@
 ## 安装
 
 ```powershell
+cd E:\work\dsh-connect-scnet
+npm install
 dsh plugin --profile desktop add "link:E:/work/dsh-connect-scnet"
 ```
 
