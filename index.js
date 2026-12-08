@@ -396,6 +396,7 @@ export function apply(ctx, config = {}) {
       settingsNs: NS,
       settingsPath: [],
       declared: false,
+      defaultBaseURL: current.baseUrl,
     }])
     ctx.llm.registerModelDiscovery(NS, async (request) => {
       const provider = typeof request?.provider === 'string' && request.provider !== '' ? request.provider : 'scnet'
