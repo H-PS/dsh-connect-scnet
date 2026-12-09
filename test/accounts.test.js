@@ -122,6 +122,20 @@ test('expiring credits rank before a larger non-expiring balance', () => {
   assert.equal(pickAccount({ accounts, quotas, now }).id, 'soon')
 })
 
+test('quota/check-in state without a probe outcome does not exclude an account', () => {
+  const accounts = [
+    normalizeAccount({ id: 'a', label: 'A', apiKey: 'sk-a' }),
+    normalizeAccount({ id: 'b', label: 'B', apiKey: 'sk-b' }),
+  ]
+  const probes = {
+    a: { lastQuotaError: '用户未登录!', lastCheckinError: '用户未登录!', lastQuotaAt: Date.now() },
+    b: { lastQuotaError: '用户未登录!', lastCheckinError: '用户未登录!', lastQuotaAt: Date.now() },
+  }
+  const ranked = rankAccounts({ accounts, probes, now: Date.now() })
+  assert.equal(ranked.every((row) => row.excludedBy === undefined), true)
+  assert.equal(pickAccount({ accounts, probes, now: Date.now() }).id, 'a')
+})
+
 test('success clears a previous cooldown and exposes a readable summary', () => {
   const now = Date.now()
   const previous = { outcome: 'rate-limited', atMs: now, retryAtMs: now + 60_000, message: 'wait' }
