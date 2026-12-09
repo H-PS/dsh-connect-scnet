@@ -64,7 +64,7 @@ test('settings card renders the account pool state', async () => {
     configured: true,
     accounts: [
       { id: 'legacy', label: '本机账号', active: true, enabled: true, apiKeyMasked: 'sk-1••••1234', hasApiKey: true, hasConsoleSession: true, probe: { label: '可用' }, quota: { totalBalance: 123 }, checkin: { ok: true, day: '2026-12-09', at: 1, error: '' } },
-      { id: 'acct_b', label: '小号', active: false, enabled: true, apiKeyMasked: 'sk-2••••5678', hasApiKey: true, hasConsoleSession: false, probe: { label: '未测试' }, quota: null, checkin: { ok: false, day: '', at: 0, error: '未配置控制台' } },
+      { id: 'acct_b', label: '小号', active: false, enabled: true, apiKeyMasked: 'sk-2••••5678', hasApiKey: true, hasConsoleSession: false, probe: { label: '未测试' }, quota: { totalBalance: 456 }, checkin: { ok: false, day: '', at: 0, error: '未配置控制台' } },
     ],
     config: { accountPool: true, autoCheckin: true, checkinMode: 'client', preferredModel: 'SCNet-Max' },
     state: { today: '2026-12-09', lastCheckinAt: 1, lastError: '' },
@@ -98,4 +98,7 @@ test('settings card renders the account pool state', async () => {
   const tree = component()
   assert.equal(tree.type, 'div')
   assert.equal(tree.children.length > 0, true)
+  const rendered = JSON.stringify(tree)
+  assert.match(rendered, /本机账号/)
+  assert.doesNotMatch(rendered, /456/, 'inactive account quota should not be rendered in the pool list')
 })
