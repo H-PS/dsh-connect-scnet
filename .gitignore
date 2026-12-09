@@ -3,3 +3,7 @@ node_modules/
 .DS_Store
 coverage/
 .env
+# Local SCNet credentials and browser sessions
+.scnet-connect.json
+.scnet-connect-state.json
+scnet-browser-profile/

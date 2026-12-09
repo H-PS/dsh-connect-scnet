@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { DEFAULT_BASE_URL, maskSecret, normalizeConfig, publicConfig, todayKey } from '../lib/config.js'
+import { DEFAULT_BASE_URL, maskSecret, normalizeConfig, publicConfig, redactMessage, todayKey } from '../lib/config.js'
 
 test('normalizeConfig fills safe defaults', () => {
   const config = normalizeConfig({})
@@ -30,6 +30,14 @@ test('publicConfig never exposes secrets', () => {
   assert.equal(visible.accounts.length, 1)
   assert.equal(visible.accounts[0].apiKey, undefined)
   assert.equal(visible.accounts[0].hasApiKey, true)
+})
+
+test('redactMessage removes credentials quoted by upstream errors', () => {
+  const text = redactMessage('bad key sk-1234567890; Cookie: Token=secret; accountId: 1234567890123456789; Token=eyJfixture')
+  assert.equal(/sk-1234567890/.test(text), false)
+  assert.equal(/secret/.test(text), false)
+  assert.equal(/1234567890123456789/.test(text), false)
+  assert.equal(/eyJhbGci/.test(text), false)
 })
 
 test('normalizeConfig keeps explicit accounts and defaults the pool on', () => {

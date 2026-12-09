@@ -37,6 +37,7 @@ import {
   loadState,
   maskSecret,
   normalizeConfig,
+  redactMessage,
   saveConfig,
   saveState,
   publicConfig,
@@ -154,7 +155,7 @@ export function apply(ctx, config = {}) {
   })
 
   const rememberError = (error) => {
-    const message = error instanceof Error ? error.message : String(error)
+    const message = redactMessage(error instanceof Error ? error.message : String(error))
     state = saveState({ lastError: message })
     return message
   }
@@ -191,7 +192,7 @@ export function apply(ctx, config = {}) {
       .reduce((sum, credit) => sum + credit.balance, 0)
     return {
       checkedAt: raw?.checkedAt ?? Date.now(),
-      accountId: account?.accountId || raw?.accountId || state.accountId || '',
+      accountId: maskSecret(account?.accountId || raw?.accountId || state.accountId || ''),
       accountLabel: account?.label || '',
       user: raw?.user ?? (account?.id === 'legacy' ? state.lastQuota?.user ?? null : null),
       credits,
@@ -254,7 +255,7 @@ export function apply(ctx, config = {}) {
       rememberQuota(account, snapshot)
       return snapshot
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
+      const message = redactMessage(error instanceof Error ? error.message : String(error))
       const previous = state.accountStates?.[account.id] ?? {}
       state = saveState({
         accountStates: { [account.id]: { ...previous, lastQuotaError: message } },
@@ -280,7 +281,7 @@ export function apply(ctx, config = {}) {
         const snapshot = await refreshAccountQuota(account, { force, allowClient: true })
         results.push({ id: account.id, ok: true, quota: snapshot })
       } catch (error) {
-        results.push({ id: account.id, ok: false, error: error instanceof Error ? error.message : String(error) })
+        results.push({ id: account.id, ok: false, error: redactMessage(error instanceof Error ? error.message : String(error)) })
       }
     }
     quota = selectedAccount() ? quotaCache.get(selectedAccount().id)?.quota ?? quota : quota
@@ -319,7 +320,7 @@ export function apply(ctx, config = {}) {
         daily: { ...daily, claimed: true },
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
+      const message = redactMessage(error instanceof Error ? error.message : String(error))
       return {
         ok: false,
         mode: 'cookie',
@@ -333,6 +334,7 @@ export function apply(ctx, config = {}) {
 
   const recordCheckin = (result, account = selectedAccount()) => {
     const claimed = result?.daily?.claimed === true
+    const errorText = claimed ? '' : redactMessage(result?.error ?? '签到未完成')
     const previous = account ? state.accountStates?.[account.id] ?? {} : {}
     const entry = account
       ? {
@@ -341,7 +343,7 @@ export function apply(ctx, config = {}) {
           lastCheckinDay: claimed ? todayKey() : previous.lastCheckinDay,
           lastCheckinOk: claimed,
           lastCheckinResult: result,
-          lastCheckinError: claimed ? '' : (result?.error ?? '签到未完成'),
+          lastCheckinError: errorText,
         }
       : undefined
     state = saveState({
@@ -350,7 +352,7 @@ export function apply(ctx, config = {}) {
       lastCheckinDay: claimed ? todayKey() : state.lastCheckinDay,
       lastCheckinOk: claimed,
       lastCheckinResult: result,
-      lastError: claimed ? '' : (result?.error ?? '签到未完成'),
+      lastError: errorText,
     })
     return result
   }
@@ -377,7 +379,7 @@ export function apply(ctx, config = {}) {
       }
     }
     if (cookieError !== undefined) {
-      const message = cookieError instanceof Error ? cookieError.message : String(cookieError)
+      const message = redactMessage(cookieError instanceof Error ? cookieError.message : String(cookieError))
       return { ok: false, mode: 'cookie', accountId: account.id, error: message, results: [], daily: null }
     }
     return {
@@ -405,7 +407,7 @@ export function apply(ctx, config = {}) {
         recordCheckin(result, account)
         rows.push({ ...result, accountId: account.id, label: account.label })
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
+        const message = redactMessage(error instanceof Error ? error.message : String(error))
         recordCheckin({ ok: false, mode: 'error', error: message, results: [], daily: null }, account)
         rows.push({ ok: false, mode: 'error', accountId: account.id, label: account.label, error: message, results: [], daily: null })
       }
@@ -498,7 +500,7 @@ export function apply(ctx, config = {}) {
     clearAccountProbe(targetId, { clearQuota: true })
     quotaCache.delete(targetId)
     persistAccounts(next, { activeAccountId })
-    return { account: accountById(current, targetId), config: publicConfig(current) }
+    return { account: publicAccount(accountById(current, targetId), maskSecret), config: publicConfig(current) }
   }
 
   const removeAccount = (id) => {
@@ -556,10 +558,10 @@ export function apply(ctx, config = {}) {
         })
         void refreshPoolQuotas({ force: true }).catch(() => {})
       } catch (error) {
-        browserLogin.fail(`网页登录成功，但保存账号失败：${error.message}`, true)
+        browserLogin.fail(`网页登录成功，但保存账号失败：${redactMessage(error instanceof Error ? error.message : String(error))}`, true)
       }
     }).catch((error) => {
-      browserLogin.fail(`网页登录失败：${error.message}`, true)
+      browserLogin.fail(`网页登录失败：${redactMessage(error instanceof Error ? error.message : String(error))}`, true)
     })
     return started
   }
@@ -651,6 +653,10 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  const publicQuota = (snapshot) => (snapshot === null || snapshot === undefined
+    ? null
+    : { ...snapshot, accountId: maskSecret(snapshot.accountId) })
+
   const statusAccounts = () => {
     const activeAccountId = selectedAccount()?.id ?? ''
     const ranked = new Map(rankAccounts({
@@ -669,12 +675,12 @@ export function apply(ctx, config = {}) {
         clientAccount: account.id === state.clientAccountId,
         probe: probeSummary(row?.probe ?? entry),
         excludedBy: account.enabled === false ? 'disabled' : row?.excludedBy ?? '',
-        quota: quotaCache.get(account.id)?.quota ?? entry.lastQuota ?? null,
+        quota: publicQuota(quotaCache.get(account.id)?.quota ?? entry.lastQuota ?? null),
         checkin: {
           day: entry.lastCheckinDay ?? '',
           ok: entry.lastCheckinOk === true,
           at: entry.lastCheckinAt ?? 0,
-          error: entry.lastCheckinError ?? '',
+          error: redactMessage(entry.lastCheckinError ?? ''),
         },
       }
     })
@@ -714,11 +720,11 @@ export function apply(ctx, config = {}) {
         lastCheckinAt: state.lastCheckinAt,
         lastCheckinOk: state.lastCheckinOk,
         lastCheckinResult: state.lastCheckinResult,
-        lastError: state.lastError,
+        lastError: redactMessage(state.lastError),
         today: todayKey(),
       },
-      quota: quotaResult,
-      quotaError,
+      quota: publicQuota(quotaResult),
+      quotaError: redactMessage(quotaError),
       client: {
         cli: clientCliPath(),
         cliExists: clientCliPath() !== '' && fs.existsSync(clientCliPath()),
@@ -813,7 +819,11 @@ export function apply(ctx, config = {}) {
     }
     if (req.method === 'POST' && suffix === '/refresh') {
       const accounts = await refreshPoolQuotas({ force: true })
-      json(res, 200, { ok: true, accounts, quota: quota ?? null })
+      json(res, 200, {
+        ok: true,
+        accounts: accounts.map((row) => ({ ...row, quota: publicQuota(row.quota) })),
+        quota: publicQuota(quota ?? null),
+      })
       return
     }
     if (req.method === 'GET' && suffix === '/models') {

@@ -221,7 +221,7 @@ window.__ModuleLoader__.load({
         if (total > 0) return claimed > 0 ? `签到完成：${claimed}/${total} 个账号已领取` : `签到完成，${total} 个账号暂未领取`
         return result?.mode === 'off' ? '自动签到已关闭' : '签到完成'
       }), [run])
-      const importKey = useCallback(() => run('import', () => request('/import-key', { method: 'POST' }), (result) => `已导入账号 ${result?.name ?? result?.accountId ?? ''}`), [run])
+      const importKey = useCallback(() => run('import', () => request('/import-key', { method: 'POST' }), (result) => `已导入账号 ${result?.name ?? '本机账号'}`), [run])
       const startWebLogin = useCallback(async () => {
         setError('')
         setNotice('')

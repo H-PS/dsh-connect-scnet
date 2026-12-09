@@ -156,6 +156,9 @@ POST https://www.scnet.cn/acx/market/coupon/claim-and-redeem
 - API Key 只写入用户目录下的配置文件；设置页只显示每个账号的掩码。
 - 多个账号的 Key、Cookie 和 JWT 都只在本机配置与内存中使用，不上传。
 - 控制台 Cookie/JWT 仅在本机内存与用户配置文件里使用，不上传。
+- 所有 HTTP 响应只返回掩码：API Key、Cookie、Token 不出现在设置页接口或状态接口里；真实 `accountId` 也按掩码返回。错误提示和状态里的上游报错会先脱敏。
+- `%USERPROFILE%\.dsh\.scnet-connect.json` 是本机明文凭据文件，**不要提交、截图或发给别人**；只应在自己的用户目录里由插件读写。
+- 网页登录使用独立 profile `%USERPROFILE%\.dsh\scnet-browser-profile`，里面是登录 Cookie；不用时可以直接删除该目录，不影响已保存的 Key。
 - 插件不修改 SCNet 客户端文件，只通过其官方 CLI 和渲染层 store 操作。
 
 ## 开发

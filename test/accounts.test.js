@@ -10,6 +10,7 @@ import {
   normalizeAccount,
   pickAccount,
   probeSummary,
+  publicAccount,
   rankAccounts,
 } from '../lib/accounts.js'
 
@@ -33,6 +34,24 @@ test('explicit accounts win over the legacy single-account fields', () => {
   })
   assert.deepEqual(accounts.map((account) => account.label), ['A', 'B'])
   assert.equal(accounts[0].id, accountIdForKey('sk-a'))
+})
+
+test('UI projection masks the key and the console account id', () => {
+  const account = normalizeAccount({
+    label: '工作账号',
+    apiKey: 'sk-1234567890',
+    accountId: '1234567890123456789',
+    consoleCookie: 'Token=secret-cookie',
+    consoleToken: 'eyJsecret-token-value',
+  }, 0)
+  const visible = publicAccount(account, (value) => String(value).length <= 8 ? '••••' : `${String(value).slice(0, 4)}••••${String(value).slice(-4)}`)
+  assert.equal(visible.apiKeyMasked, 'sk-1••••7890')
+  assert.equal(visible.accountId, '1234••••6789')
+  assert.equal(visible.hasConsoleCookie, true)
+  assert.equal(visible.hasConsoleSession, true)
+  assert.equal(Object.hasOwn(visible, 'apiKey'), false)
+  assert.equal(Object.hasOwn(visible, 'consoleCookie'), false)
+  assert.equal(Object.hasOwn(visible, 'consoleToken'), false)
 })
 
 test('classifies retryable and terminal failures', () => {
