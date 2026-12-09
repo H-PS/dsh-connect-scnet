@@ -69,5 +69,50 @@ test('plugin apply registers provider, route and disposes cleanly', async () => 
   assert.equal(payload.ok, true)
   assert.equal(payload.config.hasApiKey, false)
 
+  const call = async (method, suffix, body) => {
+    const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
+    const request = {
+      url: `/plugins/dsh-connect-scnet${suffix}`,
+      method,
+      socket: { remoteAddress: '127.0.0.1' },
+      async *[Symbol.asyncIterator]() { yield* chunks },
+    }
+    let output = ''
+    const response = {
+      headersSent: false,
+      statusCode: 0,
+      setHeader() {},
+      end(chunk) { output = String(chunk) },
+      destroy() {},
+    }
+    await route.handler(request, response)
+    return JSON.parse(output)
+  }
+
+  const added = await call('POST', '/accounts', { action: 'add', account: { label: '测试账号 A', apiKey: 'sk-test-a' } })
+  assert.equal(added.ok, true)
+  assert.equal(added.account.label, '测试账号 A')
+  assert.equal(added.config.accounts.length, 1)
+  assert.equal(added.config.accounts[0].apiKey, undefined)
+  assert.equal(added.config.accounts[0].hasApiKey, true)
+
+  const second = await call('POST', '/accounts', { action: 'add', account: { label: '测试账号 B', apiKey: 'sk-test-b' } })
+  assert.equal(second.config.accounts.length, 2)
+
+  const status = await call('GET', '/status')
+  assert.equal(status.accounts.length, 2)
+  assert.equal(status.accounts[0].apiKey, undefined)
+  assert.equal(status.configured, true)
+
+  const selected = await call('POST', '/accounts', { action: 'select', id: second.account.id })
+  assert.equal(selected.config.activeAccountId, second.account.id)
+  assert.equal(selected.config.accountPool, false)
+
+  const reset = await call('POST', '/accounts', { action: 'reset', id: second.account.id })
+  assert.equal(reset.ok, true)
+
+  const removed = await call('POST', '/accounts', { action: 'remove', id: second.account.id })
+  assert.equal(removed.config.accounts.length, 1)
+
   for (const dispose of disposers.reverse()) dispose()
 })

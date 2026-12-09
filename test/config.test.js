@@ -27,6 +27,29 @@ test('publicConfig never exposes secrets', () => {
   assert.equal('consoleCookie' in visible, false)
   assert.equal('consoleToken' in visible, false)
   assert.equal(visible.hasConsoleCookie, true)
+  assert.equal(visible.accounts.length, 1)
+  assert.equal(visible.accounts[0].apiKey, undefined)
+  assert.equal(visible.accounts[0].hasApiKey, true)
+})
+
+test('normalizeConfig keeps explicit accounts and defaults the pool on', () => {
+  const config = normalizeConfig({
+    apiKey: 'sk-legacy',
+    accounts: [
+      { label: 'A', apiKey: 'sk-a' },
+      { label: 'B', apiKey: 'sk-b', enabled: false },
+    ],
+  })
+  assert.equal(config.accountPool, true)
+  assert.equal(config.accounts.length, 2)
+  assert.equal(config.accounts[1].enabled, false)
+  assert.equal(config.apiKey, 'sk-legacy')
+  const visible = publicConfig(config)
+  assert.equal(visible.accounts.length, 2)
+  assert.equal(visible.hasApiKey, true)
+  assert.equal(visible.accountPool, true)
+  assert.equal(visible.activeAccountId, config.accounts[0].id)
+  assert.equal(config.accounts[0].enabled, true)
 })
 
 test('maskSecret handles short and empty values', () => {

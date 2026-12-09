@@ -149,6 +149,10 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState('')
       const [notice, setNotice] = useState('')
       const [apiKey, setApiKey] = useState('')
+      const [accountLabel, setAccountLabel] = useState('')
+      const [accountCookie, setAccountCookie] = useState('')
+      const [accountToken, setAccountToken] = useState('')
+      const [accountAdvanced, setAccountAdvanced] = useState(false)
       const [advanced, setAdvanced] = useState(false)
       const [clientExe, setClientExe] = useState('')
 
@@ -176,8 +180,10 @@ window.__ModuleLoader__.load({
           const result = await action()
           setNotice(success(result))
           await load(false)
+          return result
         } catch (actionError) {
           setError(actionError.message)
+          return undefined
         } finally {
           setBusy('')
         }
@@ -185,18 +191,42 @@ window.__ModuleLoader__.load({
 
       const save = useCallback((patch) => run('save', () => request('/config', { method: 'POST', body: patch }), () => '设置已保存'), [run])
       const checkin = useCallback(() => run('checkin', () => request('/checkin', { method: 'POST' }), (result) => {
-        const daily = result?.daily
-        if (daily?.claimed) return '签到成功，今日 3000 万 Tokens 已到账'
+        const claimed = Number(result?.claimed) || 0
+        const total = Number(result?.total) || 0
+        if (total > 0) return claimed > 0 ? `签到完成：${claimed}/${total} 个账号已领取` : `签到完成，${total} 个账号暂未领取`
         return result?.mode === 'off' ? '自动签到已关闭' : '签到完成'
       }), [run])
-      const importKey = useCallback(() => run('import', () => request('/import-key', { method: 'POST' }), (result) => `已获取 API Key ${result?.apiKeyMasked ?? ''}`), [run])
+      const importKey = useCallback(() => run('import', () => request('/import-key', { method: 'POST' }), (result) => `已导入账号 ${result?.name ?? result?.accountId ?? ''}`), [run])
+      const accountAction = useCallback((action, payload, success) => run(`account:${action}`, () => request('/accounts', {
+        method: 'POST',
+        body: { action, ...payload },
+      }), success), [run])
+      const addAccount = useCallback(async () => {
+        const result = await accountAction('add', {
+          account: {
+            label: accountLabel.trim(),
+            apiKey: apiKey.trim(),
+            consoleCookie: accountCookie.trim(),
+            consoleToken: accountToken.trim(),
+          },
+        }, (payload) => `已添加 ${payload?.account?.label ?? '账号'}`)
+        if (result === undefined) return
+        setAccountLabel('')
+        setApiKey('')
+        setAccountCookie('')
+        setAccountToken('')
+      }, [accountAction, accountCookie, accountLabel, accountToken, apiKey])
 
       const quota = data?.quota
       const credits = useMemo(() => groupCredits(quota?.credits), [quota])
       const daily = quota?.daily
       const today = data?.state?.today
-      const checkedToday = Boolean(daily?.claimed) || Boolean(data?.state?.lastCheckinOk && data?.state?.lastCheckinDay === today)
-      const configured = Boolean(data?.configured)
+      const accounts = data?.accounts ?? []
+      const enabledAccounts = accounts.filter((account) => account.enabled !== false)
+      const activeAccount = accounts.find((account) => account.active) ?? enabledAccounts[0] ?? accounts[0]
+      const checkedAccounts = enabledAccounts.filter((account) => account.checkin?.ok && account.checkin?.day === today)
+      const allChecked = enabledAccounts.length > 0 && checkedAccounts.length === enabledAccounts.length
+      const configured = Boolean(data?.configured) && accounts.length > 0
       const preferredModel = quota?.preferredModel || data?.config?.preferredModel || 'SCNet-Max'
       const preferredBalance = quota?.preferredModelBalance ?? 0
       const preferredCredit = credits.find((credit) => credit.resourceId === preferredModel)
@@ -214,7 +244,7 @@ window.__ModuleLoader__.load({
           ),
           h('div', { style: styles.split },
             h('span', { style: styles.badge(configured) }, configured ? '已配置' : '待配置'),
-            h('span', { style: styles.badge(checkedToday) }, checkedToday ? '今日已签到' : '今日待签到'),
+            h('span', { style: styles.badge(allChecked) }, allChecked ? '今日已全部签到' : '今日待签到'),
           ),
         ),
 
@@ -228,14 +258,14 @@ window.__ModuleLoader__.load({
             h('div', { style: styles.muted }, `${preferredModel} · ${preferredCredit?.expireTime ? `有效期至 ${preferredCredit.expireTime.slice(0, 10)}` : '签到后 7 天有效'}`),
           ),
           h('div', { style: styles.box },
-            h('div', { style: styles.label }, '今日签到'),
-            h('div', { style: styles.value }, checkedToday ? '已完成' : '未签到'),
-            h('div', { style: styles.muted }, `上次操作 ${formatTime(data?.state?.lastCheckinAt)}`),
+            h('div', { style: styles.label }, '账号池签到'),
+            h('div', { style: styles.value }, `${checkedAccounts.length}/${enabledAccounts.length}`),
+            h('div', { style: styles.muted }, enabledAccounts.length === 0 ? '还没有启用的账号' : `上次操作 ${formatTime(data?.state?.lastCheckinAt)}`),
           ),
           h('div', { style: styles.box },
-            h('div', { style: styles.label }, '账号'),
-            h('div', { style: { ...styles.value, fontSize: '16px' } }, quota?.user?.fullName || quota?.user?.userName || '未读取'),
-            h('div', { style: styles.muted }, data?.client?.running ? `客户端运行中 · PID ${data.client.pid ?? '-'}` : '客户端未运行'),
+            h('div', { style: styles.label }, '当前账号'),
+            h('div', { style: { ...styles.value, fontSize: '16px' } }, activeAccount?.label || quota?.user?.fullName || '未读取'),
+            h('div', { style: styles.muted }, accounts.length > 1 ? `${accounts.length} 个账号 · ${activeAccount?.probe?.label ?? '未测试'}` : (data?.client?.running ? `客户端运行中 · PID ${data.client.pid ?? '-'}` : '客户端未运行')),
           ),
         ),
 
@@ -265,33 +295,118 @@ window.__ModuleLoader__.load({
             )),
         ),
 
-        h('div', { style: { ...styles.box, display: 'grid', gap: '9px' } },
+        h('div', { style: { ...styles.box, display: 'grid', gap: '10px' } },
           h('div', { style: styles.row },
             h('div', null,
-              h('div', { style: styles.label }, 'API Key'),
-              h('div', { style: styles.muted }, configured ? `已保存 ${data?.config?.apiKeyMasked ?? ''}` : '用于 DSH 调用 SCNet 模型；可自动从客户端读取'),
+              h('div', { style: styles.label }, '多账号池'),
+              h('div', { style: styles.muted }, '每个账号独立保存 Key；配置 Cookie + Token 后可分别读取额度和签到。'),
             ),
             h('div', { style: styles.split },
-              h(Button, { onClick: importKey, disabled: busy !== '' }, busy === 'import' ? '读取中…' : '自动获取'),
+              h(Button, { onClick: importKey, disabled: busy !== '' }, busy === 'import' ? '读取中…' : '导入本机账号'),
+              h(Button, { primary: true, onClick: checkin, disabled: busy !== '' }, busy === 'checkin' ? '签到中…' : '全部签到'),
             ),
           ),
-          h('div', { style: styles.split },
+
+          h('label', { style: { display: 'flex', alignItems: 'center', gap: '7px', fontSize: '12px' } },
             h('input', {
-              style: { ...styles.input, flex: '1 1 260px' },
-              type: 'password',
-              value: apiKey,
-              placeholder: '粘贴 sk-…（留空则不修改）',
-              onChange: (event) => setApiKey(event.target.value),
+              type: 'checkbox',
+              checked: Boolean(data?.config?.accountPool),
+              onChange: (event) => save({ accountPool: event.target.checked }),
             }),
-            h(Button, {
-              primary: true,
-              disabled: busy !== '' || apiKey.trim() === '',
-              onClick: async () => {
-                await save({ apiKey: apiKey.trim() })
-                setApiKey('')
-              },
-            }, '保存 Key'),
-            configured ? h(Button, { onClick: () => save({ clearApiKey: true }) }, '清除') : null,
+            data?.config?.accountPool ? '自动轮换可用账号' : '只使用当前账号',
+            h('span', { style: styles.muted }, data?.config?.accountPool ? '额度快到期优先，失败自动换号' : '关闭后不自动切换'),
+          ),
+
+          accounts.length === 0
+            ? h('div', { style: styles.muted }, '还没有账号。点击「导入本机账号」，或在下面粘贴 Key 添加。')
+            : h('div', { style: styles.table }, accounts.map((account) => h('div', {
+              key: account.id,
+              style: { ...styles.box, padding: '10px 12px', display: 'grid', gap: '6px' },
+            },
+              h('div', { style: styles.row },
+                h('div', null,
+                  h('div', { style: { fontWeight: 650 } },
+                    `${account.label}${account.active ? ' · 当前' : ''}${account.enabled === false ? ' · 已停用' : ''}`,
+                  ),
+                  h('div', { style: styles.muted },
+                    `${account.apiKeyMasked || '未保存 Key'} · ${account.probe?.label ?? '未测试'}${account.quota ? ` · ${formatTokens(account.quota.totalBalance)} Tokens` : ''}${account.hasConsoleSession ? ' · 有控制台会话' : ''}`,
+                  ),
+                  account.checkin?.error ? h('div', { style: { ...styles.error, marginTop: '5px', padding: '5px 8px' } }, account.checkin.error) : null,
+                ),
+                h('div', { style: styles.split },
+                  h('label', { style: { display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px' } },
+                    h('input', {
+                      type: 'checkbox',
+                      checked: account.enabled !== false,
+                      onChange: (event) => accountAction('toggle', { id: account.id, enabled: event.target.checked }, () => '已更新账号状态'),
+                    }),
+                    '启用',
+                  ),
+                  account.active ? null : h(Button, {
+                    onClick: () => accountAction('select', { id: account.id }, () => `已切换到 ${account.label}`),
+                    disabled: busy !== '',
+                  }, '使用'),
+                  h(Button, {
+                    onClick: () => accountAction('reset', { id: account.id }, () => '已清除失败状态，下次请求会重新尝试'),
+                    disabled: busy !== '',
+                  }, '重试'),
+                  h(Button, {
+                    onClick: () => {
+                      if (globalThis.confirm?.(`确认删除账号「${account.label}」？`) !== false) {
+                        accountAction('remove', { id: account.id }, () => '账号已删除')
+                      }
+                    },
+                    disabled: busy !== '',
+                  }, '删除'),
+                ),
+              ),
+              h('div', { style: styles.muted },
+                account.checkin?.ok && account.checkin?.day === today
+                  ? `今日已签到${account.checkin.at ? ` · ${formatTime(account.checkin.at)}` : ''}`
+                  : '今日未签到',
+              ),
+            ))),
+
+          h('div', { style: { borderTop: '1px solid rgba(127,127,127,0.14)', paddingTop: '10px', display: 'grid', gap: '7px' } },
+            h('div', { style: styles.label }, '添加另一个账号'),
+            h('div', { style: styles.split },
+              h('input', {
+                style: { ...styles.input, flex: '0 1 180px' },
+                value: accountLabel,
+                placeholder: '备注，例如：小号 / 活动账号',
+                onChange: (event) => setAccountLabel(event.target.value),
+              }),
+              h('input', {
+                style: { ...styles.input, flex: '1 1 260px' },
+                type: 'password',
+                value: apiKey,
+                placeholder: '粘贴另一个账号的 sk-… Key',
+                onChange: (event) => setApiKey(event.target.value),
+              }),
+              h(Button, {
+                primary: true,
+                disabled: busy !== '' || apiKey.trim() === '',
+                onClick: addAccount,
+              }, busy === 'account:add' ? '添加中…' : '添加账号'),
+              h(Button, { onClick: () => setAccountAdvanced(!accountAdvanced) }, accountAdvanced ? '收起会话' : '控制台会话'),
+            ),
+            accountAdvanced ? h('div', { style: styles.split },
+              h('input', {
+                style: { ...styles.input, flex: '1 1 240px' },
+                type: 'password',
+                value: accountCookie,
+                placeholder: '可选：控制台 Cookie（jsessionid=…; Token=…）',
+                onChange: (event) => setAccountCookie(event.target.value),
+              }),
+              h('input', {
+                style: { ...styles.input, flex: '1 1 240px' },
+                type: 'password',
+                value: accountToken,
+                placeholder: '可选：控制台 Token 请求头',
+                onChange: (event) => setAccountToken(event.target.value),
+              }),
+            ) : null,
+            h('div', { style: styles.muted }, '只填 Key 可以调用模型；Cookie + Token 用于该账号的额度读取和自动签到，不会显示在页面。'),
           ),
         ),
 

@@ -89,3 +89,85 @@ test('stream assembles fragmented tool calls', async () => {
     globalThis.fetch = originalFetch
   }
 })
+
+test('stream rotates to the next account on a retryable failure', async () => {
+  const config = {
+    ...CONFIG,
+    apiKey: '',
+    accounts: [
+      { id: 'a', label: 'A', apiKey: 'sk-a', enabled: true },
+      { id: 'b', label: 'B', apiKey: 'sk-b', enabled: true },
+    ],
+  }
+  const attempts = []
+  const adapter = new ScnetAdapter(() => config, {
+    chooseAccount(excluded) {
+      return config.accounts.find((account) => !excluded.has(account.id))
+    },
+    recordAttempt(account, result) {
+      attempts.push(`${account.id}:${result.outcome}`)
+    },
+  })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (_url, init) => {
+    const key = init.headers.Authorization.slice('Bearer '.length)
+    if (key === 'sk-a') return new Response('slow down', { status: 429, headers: { 'retry-after': '0' } })
+    return sseResponse([
+      { choices: [{ delta: { content: '备用账号' }, finish_reason: null }] },
+      { choices: [{ delta: {}, finish_reason: 'stop' }] },
+    ])
+  }
+  try {
+    const chunks = []
+    for await (const chunk of adapter.stream({
+      provider: 'scnet',
+      model: 'SCNet-Max',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    })) chunks.push(chunk)
+    assert.equal(attempts[0], 'a:rate-limited')
+    assert.equal(attempts[1], 'b:ok')
+    assert.ok(chunks.some((chunk) => chunk.type === 'text-delta' && chunk.text === '备用账号'))
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('stream does not rotate on a request-body error', async () => {
+  const config = {
+    ...CONFIG,
+    apiKey: '',
+    accounts: [
+      { id: 'a', label: 'A', apiKey: 'sk-a', enabled: true },
+      { id: 'b', label: 'B', apiKey: 'sk-b', enabled: true },
+    ],
+  }
+  let calls = 0
+  const attempts = []
+  const adapter = new ScnetAdapter(() => config, {
+    chooseAccount(excluded) {
+      return config.accounts.find((account) => !excluded.has(account.id))
+    },
+    recordAttempt(account, result) {
+      attempts.push(`${account.id}:${result.outcome}`)
+    },
+  })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => {
+    calls += 1
+    return new Response('bad request', { status: 400 })
+  }
+  try {
+    await assert.rejects(async () => {
+      for await (const _chunk of adapter.stream({
+        provider: 'scnet',
+        model: 'SCNet-Max',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      })) { /* consume */ }
+    }, /HTTP 400|请求/)
+    assert.equal(calls, 1)
+    // A 400 is a request-body problem, not an account-health event.
+    assert.deepEqual(attempts, [])
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})

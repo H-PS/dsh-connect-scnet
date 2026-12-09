@@ -49,3 +49,53 @@ test('client bundle registers all three configuration surfaces', async () => {
   assert.equal(registrations[1].descriptor.key, 'dsh-connect-scnet')
   assert.equal(registrations[2].descriptor.key, 'dsh-connect-scnet#dsh-connect-scnet')
 })
+
+test('settings card renders the account pool state', async () => {
+  let loaded
+  globalThis.window = {
+    __ModuleLoader__: {
+      load(definition) {
+        loaded = definition
+      },
+    },
+  }
+  await import('../client.js?test=2')
+  const payload = {
+    configured: true,
+    accounts: [
+      { id: 'legacy', label: '本机账号', active: true, enabled: true, apiKeyMasked: 'sk-1••••1234', hasApiKey: true, hasConsoleSession: true, probe: { label: '可用' }, quota: { totalBalance: 123 }, checkin: { ok: true, day: '2026-12-09', at: 1, error: '' } },
+      { id: 'acct_b', label: '小号', active: false, enabled: true, apiKeyMasked: 'sk-2••••5678', hasApiKey: true, hasConsoleSession: false, probe: { label: '未测试' }, quota: null, checkin: { ok: false, day: '', at: 0, error: '未配置控制台' } },
+    ],
+    config: { accountPool: true, autoCheckin: true, checkinMode: 'client', preferredModel: 'SCNet-Max' },
+    state: { today: '2026-12-09', lastCheckinAt: 1, lastError: '' },
+    quota: { preferredModel: 'SCNet-Max', preferredModelBalance: 123, credits: [{ resourceId: 'SCNet-Max', balance: 123, expireTime: '2026-12-16 00:00:00' }], daily: { claimed: true } },
+    client: { running: true, pid: 1, exe: 'C:\\scnet.exe', cliExists: true, exeExists: true },
+  }
+  const values = [payload, false, '', '', '', '', '', '', '', false, false, 'C:\\scnet.exe']
+  let index = 0
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useCallback: (fn) => fn,
+    useEffect: () => {},
+    useMemo: (fn) => fn(),
+    useState: (initial) => {
+      const value = values[index] ?? initial
+      index += 1
+      return [value, () => {}]
+    },
+  }
+  const module = loaded.factory((name) => {
+    if (name === 'react') return react
+    throw new Error(`unexpected require: ${name}`)
+  })
+  let component
+  module.apply({
+    slots: {
+      inject(_name, callback) { callback() },
+      register(_descriptor, registered) { component = registered; return () => {} },
+    },
+  })
+  const tree = component()
+  assert.equal(tree.type, 'div')
+  assert.equal(tree.children.length > 0, true)
+})

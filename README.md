@@ -14,6 +14,8 @@
   - `cookie`：使用控制台 Cookie + JWT 直接调用 `/acx` 接口，客户端没开也能签到。
   - `off`：关闭自动签到，仍可手动点。
 - 额度看板：展示 SCNet-Max 可用额度、各模型资源、账号、客户端运行状态、今日签到状态。
+- 多账号池：可导入本机账号、手动添加多个 SCNet Key；每个账号独立签到、独立读额度。
+- 自动轮换：可用账号按额度到期时间、余额排序；遇到 401/402/429/5xx 或网络错误自动换号，400 这类请求体错误不会无意义地遍历账号。
 - API Key 自动导入：从客户端 CDP 捕获会话，读取控制台里已有的 `sk-` key，不需要手工找。
 - 设置卡片：DSH 设置 → SCNet；同时注册插件详情页卡片。
 
@@ -46,13 +48,14 @@ dsh plugin --profile desktop add "link:E:/work/dsh-connect-scnet"
 ## 首次使用
 
 1. 确保 SCNet 客户端已登录，并至少运行过一次。
-2. 打开 DSH 设置 → SCNet，点 **自动获取**。插件会：
+2. 打开 DSH 设置 → SCNet，点 **导入本机账号**。插件会：
    - 启动/连接 SCNet 客户端；
    - 通过 CDP 捕获控制台 Cookie 与 JWT；
    - 调用控制台 API 找到可用的 `sk-` key；
    - 写入 `C:\Users\<你>\.dsh\.scnet-connect.json`。
 3. 点 **立即签到**。如果当天已经领过，会显示“今日已签到”。
 4. 在 DSH 模型选择器里打开“模型”子菜单，选择 **SCNet 超算互联网 → SCNet-Max**（或其它 SCNet 模型）。插件同时会在 DSH 的 **设置 → 模型** 页注册 `SCNet 超算互联网` 提供商，方便在 Agent 预设 / 子代理默认模型里选用。
+5. 需要第二个账号时，在 **多账号池 → 添加另一个账号** 里粘贴另一个账号的 `sk-` Key；如果填了该账号的控制台 Cookie + Token，就能独立读额度和自动签到。
 
 > 每日 3000 万 Tokens 只适用于 `SCNet-Max`，领取后 7 天内有效。其它模型使用账号本身的资源额度。
 
@@ -73,12 +76,28 @@ dsh plugin --profile desktop add "link:E:/work/dsh-connect-scnet"
 | `checkinRetryMinutes` | `30` | 失败后重试间隔（分钟） |
 | `autoLaunchClient` | `true` | 需要时自动启动 SCNet 客户端 |
 | `clientExe` | 空 | 自定义客户端路径 |
-| `consoleCookie` | 空 | 控制台 Cookie（`cookie` 模式用） |
-| `consoleToken` | 空 | 控制台 JWT；为空时读客户端的 `accessToken` |
+| `consoleCookie` | 空 | 旧版单账号控制台 Cookie（新配置请写进 `accounts`） |
+| `consoleToken` | 空 | 旧版单账号控制台 JWT（新配置请写进 `accounts`） |
+| `accounts` | `[]` | 账号数组：`{ id, label, apiKey, consoleCookie, consoleToken, accountId, enabled }` |
+| `accountPool` | `true` | `true` 自动轮换；`false` 只用手动选中的账号 |
+| `activeAccountId` | 空 | 手动模式下使用的账号 id |
 | `models` | `[]` | 手工覆盖模型目录 |
 | `hiddenModels` | `[]` | 从选择器隐藏的模型 |
 | `contextWindow` | `1048576` | 上下文窗口 |
 | `maxTokens` | `8192` | 默认最大输出 |
+
+### 多账号与轮换
+
+旧版单 Key 会自动被视为 `legacy` 账号，不需要手动迁移。点「导入本机账号」后，这个账号会被写入 `accounts`，之后可以继续添加别的账号。
+
+轮换只影响模型请求；签到和额度读取按账号逐条执行：
+
+- 优先使用 3 天内到期且余额较多的账号，避免浪费即将过期的额度；
+- 遇到 401/403（Key 失效）、402（额度耗尽）、429（限流）、5xx 或网络错误，标记当前账号并尝试下一个；
+- 400 等请求体错误不切换账号，避免把同一份错误请求发给所有账号；
+- 流式响应开始后不会重试，避免把已经输出的内容重复拼接；
+- 关闭「自动轮换」后，只使用「当前账号」，适合手动指定小号或排查问题。
+- 账号被标记为「凭据失效 / 额度用尽」后会暂停使用；修好 Key 或充值后点该账号的「重试」清除失败状态。
 
 ## 工作原理
 
@@ -132,7 +151,8 @@ POST https://www.scnet.cn/acx/market/coupon/claim-and-redeem
 ## 安全说明
 
 - 不保存 SCNet 账号密码。
-- API Key 只写入用户目录下的配置文件，状态接口只返回掩码。
+- API Key 只写入用户目录下的配置文件；设置页只显示每个账号的掩码。
+- 多个账号的 Key、Cookie 和 JWT 都只在本机配置与内存中使用，不上传。
 - 控制台 Cookie/JWT 仅在本机内存与用户配置文件里使用，不上传。
 - 插件不修改 SCNet 客户端文件，只通过其官方 CLI 和渲染层 store 操作。
 

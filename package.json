@@ -1,6 +1,6 @@
 {
   "name": "dsh-connect-scnet",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "displayName": "DSH Connect SCNet",
   "description": "把超算互联网（SCNet）接入 DeepSeek Harness：OpenAI 兼容模型、每日 3000 万 Tokens 自动签到、额度看板。",

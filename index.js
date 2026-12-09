@@ -16,9 +16,23 @@ import { ScnetAdapter } from './lib/adapter.js'
 import { ScnetBridge, clientCliPath, findClientExe, readRuntime } from './lib/bridge.js'
 import { ScnetConsole } from './lib/console.js'
 import {
+  accountById,
+  accountIdForKey,
+  effectiveAccounts,
+  enabledAccounts,
+  mergeProbe,
+  nextActiveAccountId,
+  normalizeAccount,
+  pickAccount,
+  probeSummary,
+  publicAccount,
+  rankAccounts,
+} from './lib/accounts.js'
+import {
   CONFIG_PATH,
   loadConfig,
   loadState,
+  maskSecret,
   normalizeConfig,
   saveConfig,
   saveState,
@@ -46,6 +60,7 @@ export const Config = Schema.object({
   checkinRetryMinutes: Schema.number().min(5).max(720).step(5).default(30).description('客户端签到失败后的重试间隔（分钟）'),
   autoLaunchClient: Schema.boolean().default(true).description('需要时自动启动 SCNet 客户端'),
   clientExe: Schema.string().default('').description('SCNet 客户端可执行文件路径，留空自动探测'),
+  accountPool: Schema.boolean().default(true).description('在多个 SCNet 账号之间自动轮换'),
   preferredModel: Schema.string().default('SCNet-Max').description('卡片和提供方默认展示的模型'),
 })
 
@@ -75,8 +90,44 @@ export function apply(ctx, config = {}) {
   let disposed = false
   let timer
   let startupTimer
+  const quotaCache = new Map()
+  for (const [accountId, entry] of Object.entries(state.accountStates ?? {})) {
+    if (entry?.lastQuota) quotaCache.set(accountId, { at: Number(entry.lastQuotaAt) || 0, quota: entry.lastQuota })
+  }
 
-  const adapter = new ScnetAdapter(() => current)
+  const accountList = () => effectiveAccounts(current)
+  const selectedAccount = () => {
+    const accounts = accountList()
+    return accounts.find((account) => account.id === current.activeAccountId && account.enabled !== false)
+      ?? accounts.find((account) => account.enabled)
+      ?? accounts[0]
+  }
+  const chooseAccount = (excludedIds) => {
+    if (!current.accountPool) {
+      const active = selectedAccount()
+      return active !== undefined && active.enabled !== false && active.apiKey !== '' && !excludedIds.has(active.id)
+        ? active
+        : undefined
+    }
+    return pickAccount({
+      accounts: accountList(),
+      probes: state.accountStates,
+      quotas: Object.fromEntries(quotaCache),
+      activeAccountId: current.activeAccountId,
+      poolEnabled: true,
+      excludedIds,
+    })
+  }
+  const recordAttempt = (account, result) => {
+    const previous = state.accountStates?.[account.id]
+    const probe = mergeProbe(previous, { ...result, atMs: result.atMs ?? Date.now() })
+    state = saveState({
+      accountStates: { [account.id]: probe },
+      lastAccountId: account.id,
+    })
+  }
+
+  const adapter = new ScnetAdapter(() => current, { chooseAccount, recordAttempt })
 
   const getBridge = () => {
     const key = JSON.stringify({
@@ -91,11 +142,11 @@ export function apply(ctx, config = {}) {
     return bridge
   }
 
-  const makeConsole = (session) => new ScnetConsole({
+  const makeConsole = (session, account = selectedAccount()) => new ScnetConsole({
     ...current,
-    accountId: state.accountId,
-    consoleCookie: session?.cookie ?? current.consoleCookie,
-    consoleToken: session?.token ?? current.consoleToken,
+    accountId: account?.accountId || state.accountId,
+    consoleCookie: session?.cookie ?? account?.consoleCookie ?? current.consoleCookie,
+    consoleToken: session?.token ?? account?.consoleToken ?? current.consoleToken,
   })
 
   const rememberError = (error) => {
@@ -127,7 +178,7 @@ export function apply(ctx, config = {}) {
       ?? null
   }
 
-  const quotaSnapshot = (raw) => {
+  const quotaSnapshot = (raw, account) => {
     const credits = compactCredits(raw?.credits)
     const activities = Array.isArray(raw?.activities) ? raw.activities : []
     const daily = dailyOf(activities)
@@ -136,7 +187,9 @@ export function apply(ctx, config = {}) {
       .reduce((sum, credit) => sum + credit.balance, 0)
     return {
       checkedAt: raw?.checkedAt ?? Date.now(),
-      user: raw?.user ?? state.lastQuota?.user ?? null,
+      accountId: account?.accountId || raw?.accountId || state.accountId || '',
+      accountLabel: account?.label || '',
+      user: raw?.user ?? (account?.id === 'legacy' ? state.lastQuota?.user ?? null : null),
       credits,
       activities,
       daily,
@@ -146,51 +199,93 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  const refreshQuota = async ({ force = false } = {}) => {
-    if (!force && quota !== undefined && Date.now() - quotaAt < QUOTA_CACHE_MS) return quota
+  const rememberQuota = (account, snapshot) => {
+    const at = Date.now()
+    quotaCache.set(account.id, { at, quota: snapshot })
+    const previous = state.accountStates?.[account.id] ?? {}
+    state = saveState({
+      accountStates: { [account.id]: { ...previous, lastQuota: snapshot, lastQuotaAt: at, lastQuotaError: '' } },
+      lastQuota: snapshot,
+      lastQuotaAt: at,
+      lastError: '',
+    })
+  }
+
+  const readConsoleQuota = async (account) => {
+    const consoleApi = makeConsole(undefined, account)
+    const activities = await consoleApi.listActivities()
+    const accountId = account.accountId || await consoleApi.resolveAccountId().catch(() => '')
+    if (accountId !== '' && accountId !== account.accountId) {
+      updateAccount(account.id, { accountId })
+    }
+    const credits = accountId ? await consoleApi.freeCredits(accountId).catch(() => []) : []
+    const codes = activities.map((activity) => activity.marketActivityId).filter(Boolean)
+    const statuses = await consoleApi.claimStatus(codes).catch(() => new Map())
+    return quotaSnapshot({
+      user: null,
+      credits,
+      activities: activities.map((activity) => ({
+        code: activity.marketActivityId,
+        name: activity.activityName,
+        goals: activity.activityGoals,
+        eligible: activity.eligible,
+        hasResource: activity.hasResource,
+        claimed: statuses.get(activity.marketActivityId) === true,
+      })),
+    }, account)
+  }
+
+  const refreshAccountQuota = async (account, { force = false, allowClient = true } = {}) => {
+    const cached = quotaCache.get(account.id)
+    if (!force && cached !== undefined && Date.now() - cached.at < QUOTA_CACHE_MS) return cached.quota
     try {
-      const raw = await getBridge().quota({ allowLaunch: current.consoleCookie === '' })
-      quota = quotaSnapshot(raw)
-      quotaAt = Date.now()
-      state = saveState({ lastQuota: quota, lastQuotaAt: quotaAt, lastError: '' })
-      return quota
-    } catch (bridgeError) {
-      if (current.consoleCookie !== '') {
-        try {
-          const consoleApi = makeConsole()
-          const activities = await consoleApi.listActivities()
-          const accountId = state.accountId || await consoleApi.resolveAccountId().catch(() => '')
-          if (accountId !== '' && accountId !== state.accountId) {
-            state = saveState({ accountId })
-          }
-          const credits = accountId ? await consoleApi.freeCredits(accountId).catch(() => []) : []
-          const codes = activities.map((activity) => activity.marketActivityId).filter(Boolean)
-          const statuses = await consoleApi.claimStatus(codes).catch(() => new Map())
-          quota = quotaSnapshot({
-            user: state.lastQuota?.user ?? null,
-            credits,
-            activities: activities.map((activity) => ({
-              code: activity.marketActivityId,
-              name: activity.activityName,
-              goals: activity.activityGoals,
-              eligible: activity.eligible,
-              hasResource: activity.hasResource,
-              claimed: statuses.get(activity.marketActivityId) === true,
-            })),
-          })
-          quotaAt = Date.now()
-          state = saveState({ lastQuota: quota, lastQuotaAt: quotaAt, lastError: '' })
-          return quota
-        } catch (cookieError) {
-          throw cookieError
-        }
+      const snapshot = account.consoleCookie !== '' && account.consoleToken !== ''
+        ? await readConsoleQuota(account)
+        : (allowClient && (account.id === 'legacy' || account.id === state.clientAccountId)
+            ? quotaSnapshot(await getBridge().quota({ allowLaunch: current.autoLaunchClient }), account)
+            : undefined)
+      if (snapshot === undefined) {
+        throw new Error('该账号未配置控制台 Cookie + Token，无法读取额度')
       }
-      throw bridgeError
+      rememberQuota(account, snapshot)
+      return snapshot
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const previous = state.accountStates?.[account.id] ?? {}
+      state = saveState({
+        accountStates: { [account.id]: { ...previous, lastQuotaError: message } },
+        lastError: message,
+      })
+      throw error
     }
   }
 
-  const cookieCheckin = async () => {
-    const consoleApi = makeConsole()
+  const refreshQuota = async ({ force = false } = {}) => {
+    const account = selectedAccount()
+    if (account === undefined) throw new Error('尚未配置 SCNet API Key')
+    const snapshot = await refreshAccountQuota(account, { force })
+    quota = snapshot
+    quotaAt = Date.now()
+    return snapshot
+  }
+
+  const refreshPoolQuotas = async ({ force = true } = {}) => {
+    const results = []
+    for (const account of enabledAccounts(current)) {
+      try {
+        const snapshot = await refreshAccountQuota(account, { force, allowClient: true })
+        results.push({ id: account.id, ok: true, quota: snapshot })
+      } catch (error) {
+        results.push({ id: account.id, ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    }
+    quota = selectedAccount() ? quotaCache.get(selectedAccount().id)?.quota ?? quota : quota
+    quotaAt = Date.now()
+    return results
+  }
+
+  const cookieCheckin = async (account = selectedAccount()) => {
+    const consoleApi = makeConsole(undefined, account)
     const activities = await consoleApi.listActivities()
     const daily = dailyOf(activities.map((activity) => ({
       code: activity.marketActivityId,
@@ -198,13 +293,14 @@ export function apply(ctx, config = {}) {
       goals: activity.activityGoals,
     })))
     if (daily === null) {
-      return { ok: false, mode: 'cookie', error: '未找到每日 Token 活动', results: [], daily: null }
+      return { ok: false, mode: 'cookie', accountId: account?.id, error: '未找到每日 Token 活动', results: [], daily: null }
     }
     const statuses = await consoleApi.claimStatus([daily.code])
     if (statuses.get(daily.code) === true) {
       return {
         ok: true,
         mode: 'cookie',
+        accountId: account?.id,
         results: [{ ...daily, status: 'already' }],
         daily: { ...daily, claimed: true },
       }
@@ -214,6 +310,7 @@ export function apply(ctx, config = {}) {
       return {
         ok: true,
         mode: 'cookie',
+        accountId: account?.id,
         results: [{ ...daily, status: 'claimed' }],
         daily: { ...daily, claimed: true },
       }
@@ -222,6 +319,7 @@ export function apply(ctx, config = {}) {
       return {
         ok: false,
         mode: 'cookie',
+        accountId: account?.id,
         error: message,
         results: [{ ...daily, status: 'error', error: message }],
         daily: { ...daily, claimed: false },
@@ -229,9 +327,21 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  const recordCheckin = (result) => {
+  const recordCheckin = (result, account = selectedAccount()) => {
     const claimed = result?.daily?.claimed === true
+    const previous = account ? state.accountStates?.[account.id] ?? {} : {}
+    const entry = account
+      ? {
+          ...previous,
+          lastCheckinAt: Date.now(),
+          lastCheckinDay: claimed ? todayKey() : previous.lastCheckinDay,
+          lastCheckinOk: claimed,
+          lastCheckinResult: result,
+          lastCheckinError: claimed ? '' : (result?.error ?? '签到未完成'),
+        }
+      : undefined
     state = saveState({
+      ...(account ? { accountStates: { [account.id]: entry } } : {}),
       lastCheckinAt: Date.now(),
       lastCheckinDay: claimed ? todayKey() : state.lastCheckinDay,
       lastCheckinOk: claimed,
@@ -246,42 +356,175 @@ export function apply(ctx, config = {}) {
     return { ...result, ok: result?.daily?.claimed === true, mode: 'client' }
   }
 
+  const checkinAccount = async (account) => {
+    let cookieError
+    if (account.consoleCookie !== '' && account.consoleToken !== '') {
+      try {
+        return await cookieCheckin(account)
+      } catch (error) {
+        cookieError = error
+      }
+    }
+    if (current.checkinMode === 'client' && (account.id === 'legacy' || account.id === state.clientAccountId)) {
+      try {
+        return await clientCheckin({ allowLaunch: current.autoLaunchClient })
+      } catch (bridgeError) {
+        if (cookieError === undefined) cookieError = bridgeError
+      }
+    }
+    if (cookieError !== undefined) {
+      const message = cookieError instanceof Error ? cookieError.message : String(cookieError)
+      return { ok: false, mode: 'cookie', accountId: account.id, error: message, results: [], daily: null }
+    }
+    return {
+      ok: false,
+      mode: 'cookie',
+      accountId: account.id,
+      error: '该账号未配置控制台 Cookie + Token，且不是当前客户端账号',
+      results: [],
+      daily: null,
+    }
+  }
+
   const checkin = async () => {
     if (current.checkinMode === 'off') {
-      return { ok: false, mode: 'off', error: '自动签到已关闭' }
+      return { ok: false, mode: 'off', error: '自动签到已关闭', results: [] }
     }
-    if (current.checkinMode === 'client') {
-      let result
+    const accounts = enabledAccounts(current)
+    if (accounts.length === 0) {
+      return { ok: false, mode: 'multi', error: '尚未配置 SCNet 账号', results: [] }
+    }
+    const rows = []
+    for (const account of accounts) {
       try {
-        // If a console session exists, do not pay the desktop-client startup
-        // cost just to discover that the daily activity was already claimed.
-        result = await clientCheckin({ allowLaunch: current.consoleCookie === '' })
-      } catch (bridgeError) {
-        if (current.consoleCookie === '') {
-          rememberError(bridgeError)
-          throw bridgeError
-        }
-        try {
-          result = await cookieCheckin()
-        } catch (cookieError) {
-          const message = cookieError instanceof Error ? cookieError.message : String(cookieError)
-          result = { ok: false, mode: 'cookie', error: message, results: [], daily: null }
-        }
-        if (result.ok !== true && current.autoLaunchClient) {
-          try {
-            result = await clientCheckin({ allowLaunch: true })
-          } catch (launchError) {
-            rememberError(launchError)
-          }
-        }
+        const result = await checkinAccount(account)
+        recordCheckin(result, account)
+        rows.push({ ...result, accountId: account.id, label: account.label })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        recordCheckin({ ok: false, mode: 'error', error: message, results: [], daily: null }, account)
+        rows.push({ ok: false, mode: 'error', accountId: account.id, label: account.label, error: message, results: [], daily: null })
       }
-      recordCheckin(result)
-      void refreshQuota({ force: true }).catch(() => {})
-      return result
+      // Keep the console polite when several accounts share a session.
+      await new Promise((resolve) => setTimeout(resolve, 350))
     }
-    const result = recordCheckin(await cookieCheckin())
-    void refreshQuota({ force: true }).catch(() => {})
-    return result
+    const claimed = rows.filter((row) => row.daily?.claimed === true).length
+    const firstDaily = rows.find((row) => row.daily)?.daily ?? null
+    const firstError = rows.find((row) => row.ok !== true)?.error ?? ''
+    const summary = {
+      ok: claimed > 0,
+      mode: 'multi',
+      claimed,
+      total: rows.length,
+      results: rows,
+      daily: firstDaily,
+      error: claimed > 0 ? '' : firstError,
+    }
+    state = saveState({
+      lastCheckinResult: summary,
+      lastCheckinOk: claimed > 0,
+      lastError: summary.error,
+    })
+    void refreshPoolQuotas({ force: true }).catch(() => {})
+    return summary
+  }
+
+  const persistAccounts = (accounts, extra = {}) => {
+    current = saveConfig(normalizeConfig({
+      ...current,
+      ...extra,
+      accounts,
+      // Once accounts are explicit, keep one source of truth. Leaving the old
+      // top-level fields behind would duplicate keys and let a stale key win
+      // after a future migration.
+      apiKey: '',
+      consoleCookie: '',
+      consoleToken: '',
+    }))
+    adapter.invalidateModels()
+    bridge?.close()
+    bridge = undefined
+    bridgeKey = ''
+    quota = undefined
+    quotaAt = 0
+    return current
+  }
+
+  const updateAccount = (id, patch) => {
+    const accounts = accountList().map((account) => (account.id === id ? { ...account, ...patch, id: account.id } : account))
+    persistAccounts(accounts)
+    return accountById(current, id)
+  }
+
+  // Re-adding/importing a key or re-enabling an account is a deliberate retry:
+  // drop the old account-level failure so a fixed key is not parked forever.
+  const clearAccountProbe = (id, { clearQuota = false } = {}) => {
+    const previous = state.accountStates?.[id]
+    if (previous === undefined || previous === null || typeof previous !== 'object') return
+    const { outcome, retryAtMs, message, status, atMs, code, source, ...rest } = previous
+    if (clearQuota) {
+      delete rest.lastQuota
+      delete rest.lastQuotaAt
+      delete rest.lastQuotaError
+    }
+    state = saveState({ accountStates: { [id]: rest }, lastError: '' })
+  }
+
+  const addAccount = (input = {}) => {
+    const apiKey = String(input.apiKey ?? '').trim()
+    if (apiKey === '') throw new Error('请填写 SCNet API Key')
+    const accounts = accountList()
+    const normalized = normalizeAccount({
+      ...input,
+      id: String(input.id ?? '').trim() || accountIdForKey(apiKey),
+      label: String(input.label ?? '').trim() || `SCNet 账号 ${accounts.length + 1}`,
+      apiKey,
+    }, accounts.length)
+    const existing = accounts.find((account) => account.id === normalized.id || account.apiKey === apiKey)
+    let next
+    const targetId = existing?.id ?? normalized.id
+    if (existing !== undefined) {
+      next = accounts.map((account) => (account.id === existing.id
+        ? { ...account, ...normalized, id: existing.id }
+        : account))
+    } else {
+      next = [...accounts, normalized]
+    }
+    const activeAccountId = current.activeAccountId || targetId
+    clearAccountProbe(targetId, { clearQuota: true })
+    quotaCache.delete(targetId)
+    persistAccounts(next, { activeAccountId })
+    return { account: accountById(current, targetId), config: publicConfig(current) }
+  }
+
+  const removeAccount = (id) => {
+    const accounts = accountList().filter((account) => account.id !== id)
+    const activeAccountId = current.activeAccountId === id ? nextActiveAccountId({ accounts }, id) : current.activeAccountId
+    persistAccounts(accounts, { activeAccountId })
+    quotaCache.delete(id)
+    return publicConfig(current)
+  }
+
+  const toggleAccount = (id, enabled) => {
+    const accounts = accountList().map((account) => (account.id === id ? { ...account, enabled: enabled !== false } : account))
+    if (enabled !== false) clearAccountProbe(id)
+    const activeAccountId = current.activeAccountId === id && enabled === false
+      ? nextActiveAccountId({ accounts }, id)
+      : current.activeAccountId
+    persistAccounts(accounts, { activeAccountId })
+    return publicConfig(current)
+  }
+
+  const selectAccount = (id) => {
+    if (accountById(current, id) === undefined) throw new Error('账号不存在')
+    persistAccounts(accountList(), { activeAccountId: id, accountPool: false })
+    return publicConfig(current)
+  }
+
+  const resetAccount = (id) => {
+    if (accountById(current, id) === undefined) throw new Error('账号不存在')
+    clearAccountProbe(id)
+    return publicConfig(current)
   }
 
   const importKey = async () => {
@@ -291,35 +534,50 @@ export function apply(ctx, config = {}) {
     } catch {
       session = undefined
     }
-    const consoleApi = makeConsole(session)
+    const consoleApi = new ScnetConsole({
+      ...current,
+      consoleCookie: session?.cookie ?? current.consoleCookie,
+      consoleToken: session?.token ?? current.consoleToken,
+    })
     const imported = await consoleApi.importApiKey()
-    current = saveConfig({ ...current, apiKey: imported.apiKey })
-    adapter.invalidateModels()
+    const accounts = accountList()
+    const existing = accounts.find((account) => account.apiKey === imported.apiKey)
+    const account = normalizeAccount({
+      id: existing?.id,
+      label: existing?.label || imported.name || '本机账号',
+      apiKey: imported.apiKey,
+      consoleCookie: session?.cookie ?? existing?.consoleCookie ?? current.consoleCookie,
+      consoleToken: session?.token ?? existing?.consoleToken ?? current.consoleToken,
+      accountId: imported.accountId || existing?.accountId || state.accountId,
+      enabled: true,
+    }, accounts.length)
+    const next = existing === undefined
+      ? [...accounts, account]
+      : accounts.map((row) => (row.id === existing.id ? { ...row, ...account, id: existing.id } : row))
+    const targetId = existing?.id ?? account.id
+    clearAccountProbe(targetId, { clearQuota: true })
+    quotaCache.delete(targetId)
+    persistAccounts(next, { activeAccountId: current.activeAccountId || existing?.id || account.id })
     state = saveState({
       accountId: imported.accountId || state.accountId,
+      clientAccountId: existing?.id ?? account.id,
       lastSessionCookie: session?.cookie ?? state.lastSessionCookie,
       lastSessionToken: session?.token ?? state.lastSessionToken,
       lastError: '',
     })
-    // Persist a captured console session so a later client-closed check-in can
-    // still use the cookie fallback without another CDP round trip.
-    if (session?.cookie) {
-      current = saveConfig({ ...current, consoleCookie: session.cookie, consoleToken: session.token })
-    }
-    quota = undefined
-    quotaAt = 0
     return {
       ok: true,
       source: imported.source,
       name: imported.name,
-      apiKeyMasked: `${imported.apiKey.slice(0, 4)}••••${imported.apiKey.slice(-4)}`,
+      accountId: existing?.id ?? account.id,
+      apiKeyMasked: maskSecret(imported.apiKey),
       modelNames: imported.modelNames,
     }
   }
 
   const bootstrap = async () => {
     if (disposed) return
-    if (current.apiKey === '') {
+    if (enabledAccounts(current).length === 0) {
       try {
         await importKey()
       } catch (error) {
@@ -337,10 +595,16 @@ export function apply(ctx, config = {}) {
 
   const maybeAutoCheckin = async (reason) => {
     if (disposed || !current.autoCheckin || current.checkinMode === 'off') return undefined
-    if (state.lastCheckinDay === todayKey() && state.lastCheckinOk) return undefined
+    const accounts = enabledAccounts(current)
+    if (accounts.length === 0) return undefined
+    const pending = accounts.filter((account) => {
+      const entry = state.accountStates?.[account.id]
+      return entry?.lastCheckinDay !== todayKey() || entry?.lastCheckinOk !== true
+    })
+    if (pending.length === 0) return undefined
     if (Date.now() - state.lastCheckinAt < current.checkinRetryMinutes * 60_000) return undefined
     try {
-      ctx.logger?.info?.(`[${NS}] check-in (${reason})`)
+      ctx.logger?.info?.(`[${NS}] check-in (${reason}, ${pending.length} account${pending.length > 1 ? 's' : ''})`)
       return await checkin()
     } catch (error) {
       rememberError(error)
@@ -348,17 +612,50 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  const status = async ({ refresh = false } = {}) => {
-    let quotaResult = quota ?? state.lastQuota ?? null
-    let quotaError = state.lastError
-    if (refresh) {
-      try {
-        quotaResult = await refreshQuota({ force: true })
-        quotaError = ''
-      } catch (error) {
-        quotaError = error instanceof Error ? error.message : String(error)
+  const statusAccounts = () => {
+    const activeAccountId = selectedAccount()?.id ?? ''
+    const ranked = new Map(rankAccounts({
+      accounts: accountList(),
+      probes: state.accountStates,
+      quotas: Object.fromEntries(quotaCache),
+      activeAccountId,
+      poolEnabled: current.accountPool,
+    }).map((row) => [row.account.id, row]))
+    return accountList().map((account) => {
+      const row = ranked.get(account.id)
+      const entry = state.accountStates?.[account.id] ?? {}
+      return {
+        ...publicAccount(account, maskSecret),
+        active: account.id === activeAccountId,
+        clientAccount: account.id === state.clientAccountId,
+        probe: probeSummary(row?.probe ?? entry),
+        excludedBy: account.enabled === false ? 'disabled' : row?.excludedBy ?? '',
+        quota: quotaCache.get(account.id)?.quota ?? entry.lastQuota ?? null,
+        checkin: {
+          day: entry.lastCheckinDay ?? '',
+          ok: entry.lastCheckinOk === true,
+          at: entry.lastCheckinAt ?? 0,
+          error: entry.lastCheckinError ?? '',
+        },
       }
-    } else if (quotaResult === null) {
+    })
+  }
+
+  const status = async ({ refresh = false } = {}) => {
+    const active = selectedAccount()
+    let quotaResult = active
+      ? quotaCache.get(active.id)?.quota
+        ?? state.accountStates?.[active.id]?.lastQuota
+        ?? (active.id === 'legacy' ? state.lastQuota : null)
+      : null
+    let quotaError = active
+      ? state.accountStates?.[active.id]?.lastQuotaError ?? (active.id === 'legacy' ? state.lastError : '')
+      : ''
+    if (refresh) {
+      await refreshPoolQuotas({ force: true })
+      quotaResult = active ? quotaCache.get(active.id)?.quota ?? quotaResult : null
+      quotaError = active ? state.accountStates?.[active.id]?.lastQuotaError ?? '' : ''
+    } else if (quotaResult === null && active !== undefined) {
       refreshQuota().catch((error) => {
         if (!disposed) rememberError(error)
       })
@@ -367,10 +664,12 @@ export function apply(ctx, config = {}) {
     const runtimePid = Number(runtime?.pid)
     const clientRunning = Number.isInteger(runtimePid) && runtimePid > 0 && processAlive(runtimePid)
     const clientExe = findClientExe(current.clientExe)
+    const accounts = statusAccounts()
     return {
       ok: true,
-      configured: current.apiKey !== '',
+      configured: accounts.some((account) => account.hasApiKey),
       config: publicConfig(current),
+      accounts,
       state: {
         lastCheckinDay: state.lastCheckinDay,
         lastCheckinAt: state.lastCheckinAt,
@@ -410,6 +709,8 @@ export function apply(ctx, config = {}) {
       'preferredModel',
       'contextWindow',
       'maxTokens',
+      'accountPool',
+      'activeAccountId',
     ]) {
       if (Object.prototype.hasOwnProperty.call(body, key)) next[key] = body[key]
     }
@@ -471,11 +772,42 @@ export function apply(ctx, config = {}) {
       return
     }
     if (req.method === 'POST' && suffix === '/refresh') {
-      json(res, 200, { ok: true, quota: await refreshQuota({ force: true }) })
+      const accounts = await refreshPoolQuotas({ force: true })
+      json(res, 200, { ok: true, accounts, quota: quota ?? null })
       return
     }
     if (req.method === 'GET' && suffix === '/models') {
-      json(res, 200, { ok: true, models: await adapter.listModels('scnet'), configured: current.apiKey !== '' })
+      json(res, 200, { ok: true, models: await adapter.listModels('scnet'), configured: enabledAccounts(current).length > 0 })
+      return
+    }
+    if (req.method === 'POST' && suffix === '/accounts') {
+      const body = await readJsonBody(req)
+      const action = String(body?.action ?? '')
+      if (action === 'add') {
+        json(res, 200, { ok: true, ...addAccount(body.account ?? body) })
+        return
+      }
+      if (action === 'remove') {
+        json(res, 200, { ok: true, config: removeAccount(String(body.id ?? '')) })
+        return
+      }
+      if (action === 'select') {
+        json(res, 200, { ok: true, config: selectAccount(String(body.id ?? '')) })
+        return
+      }
+      if (action === 'toggle') {
+        json(res, 200, { ok: true, config: toggleAccount(String(body.id ?? ''), body.enabled !== false) })
+        return
+      }
+      if (action === 'reset') {
+        json(res, 200, { ok: true, config: resetAccount(String(body.id ?? '')) })
+        return
+      }
+      if (action === 'checkin') {
+        json(res, 200, await checkin())
+        return
+      }
+      json(res, 400, { ok: false, error: '未知的账号操作' })
       return
     }
     if (req.method === 'GET' && suffix === '/config') {
