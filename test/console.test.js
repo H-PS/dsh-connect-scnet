@@ -45,6 +45,23 @@ test('console requests fail clearly without a session', async () => {
   })
 })
 
+test('cookie-only requests omit the Token header', async () => {
+  const originalFetch = globalThis.fetch
+  let headers
+  globalThis.fetch = async (_url, init) => {
+    headers = init.headers
+    return jsonResponse({ records: [] })
+  }
+  try {
+    const client = new ScnetConsole({ consoleCookie: 'jsessionid=x; TGC=y', cookieOnly: true })
+    await client.listActivities()
+    assert.equal(Object.hasOwn(headers, 'Token'), false)
+    assert.equal(headers.Cookie, 'jsessionid=x; TGC=y')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
 test('resolveAccountId falls back to the API-key list', async () => {
   const originalFetch = globalThis.fetch
   globalThis.fetch = async () => jsonResponse({ records: [{ accountId: '1234567890123456789' }] })

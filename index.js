@@ -9,10 +9,13 @@
  */
 
 import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 
 import Schema from '@deepseek-ai/schemastery'
 
 import { ScnetAdapter } from './lib/adapter.js'
+import { BrowserLoginSession } from './lib/browser-login.js'
 import { ScnetBridge, clientCliPath, findClientExe, readRuntime } from './lib/bridge.js'
 import { ScnetConsole } from './lib/console.js'
 import {
@@ -85,6 +88,7 @@ export function apply(ctx, config = {}) {
   let state = loadState()
   let bridge
   let bridgeKey = ''
+  let browserLogin
   let quota
   let quotaAt = 0
   let disposed = false
@@ -527,6 +531,41 @@ export function apply(ctx, config = {}) {
     return publicConfig(current)
   }
 
+  const webLoginStatus = () => browserLogin?.snapshot() ?? {
+    status: 'idle',
+    message: '',
+    browser: '',
+  }
+
+  const startWebLogin = async () => {
+    if (browserLogin?.isRunning()) return webLoginStatus()
+    browserLogin = new BrowserLoginSession({
+      profileDir: path.join(os.homedir(), '.dsh', 'scnet-browser-profile'),
+      config: current,
+    })
+    const started = await browserLogin.start()
+    void browserLogin.wait().then((result) => {
+      if (!result.ok) return
+      try {
+        addAccount({
+          apiKey: result.key,
+          label: result.label,
+          accountId: result.accountId,
+          consoleCookie: result.cookie,
+          consoleToken: result.token,
+        })
+        void refreshPoolQuotas({ force: true }).catch(() => {})
+      } catch (error) {
+        browserLogin.fail(`网页登录成功，但保存账号失败：${error.message}`, true)
+      }
+    }).catch((error) => {
+      browserLogin.fail(`网页登录失败：${error.message}`, true)
+    })
+    return started
+  }
+
+  const cancelWebLogin = () => browserLogin?.cancel() ?? webLoginStatus()
+
   const importKey = async () => {
     let session
     try {
@@ -757,6 +796,7 @@ export function apply(ctx, config = {}) {
     clearInterval(timer)
     clearTimeout(startupTimer)
     bridge?.close()
+    browserLogin?.cancel()
   })
 
   const route = async (req, res) => {
@@ -817,6 +857,18 @@ export function apply(ctx, config = {}) {
     if (req.method === 'POST' && suffix === '/config') {
       const body = await readJsonBody(req)
       json(res, 200, { ok: true, config: saveUserConfig(body) })
+      return
+    }
+    if (req.method === 'GET' && suffix === '/browser-login') {
+      json(res, 200, webLoginStatus())
+      return
+    }
+    if (req.method === 'POST' && suffix === '/browser-login') {
+      json(res, 200, { ok: true, ...await startWebLogin() })
+      return
+    }
+    if (req.method === 'POST' && suffix === '/browser-login/cancel') {
+      json(res, 200, { ok: true, ...cancelWebLogin() })
       return
     }
     if (req.method === 'POST' && suffix === '/import-key') {

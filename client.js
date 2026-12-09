@@ -155,6 +155,7 @@ window.__ModuleLoader__.load({
       const [accountAdvanced, setAccountAdvanced] = useState(false)
       const [advanced, setAdvanced] = useState(false)
       const [clientExe, setClientExe] = useState('')
+      const [webLogin, setWebLogin] = useState(null)
 
       const load = useCallback(async (refresh) => {
         setLoading(true)
@@ -171,6 +172,30 @@ window.__ModuleLoader__.load({
       }, [])
 
       useEffect(() => { load(false) }, [load])
+
+      useEffect(() => {
+        const status = webLogin?.status
+        if (status !== 'starting' && status !== 'waiting') return undefined
+        let stopped = false
+        const poll = async () => {
+          try {
+            const next = await request('/browser-login')
+            if (stopped) return
+            setWebLogin(next)
+            if (next.status === 'success') {
+              setNotice(next.message || '网页登录成功，账号已添加')
+              await load(false)
+            } else if (next.status === 'failed' || next.status === 'cancelled') {
+              setError(next.message || '网页登录未完成')
+            }
+          } catch (pollError) {
+            if (!stopped) setError(pollError.message)
+          }
+        }
+        void poll()
+        const timer = setInterval(poll, 2500)
+        return () => { stopped = true; clearInterval(timer) }
+      }, [webLogin?.status, load])
 
       const run = useCallback(async (name, action, success) => {
         setBusy(name)
@@ -197,6 +222,26 @@ window.__ModuleLoader__.load({
         return result?.mode === 'off' ? '自动签到已关闭' : '签到完成'
       }), [run])
       const importKey = useCallback(() => run('import', () => request('/import-key', { method: 'POST' }), (result) => `已导入账号 ${result?.name ?? result?.accountId ?? ''}`), [run])
+      const startWebLogin = useCallback(async () => {
+        setError('')
+        setNotice('')
+        try {
+          const result = await request('/browser-login', { method: 'POST' })
+          setWebLogin(result)
+          setNotice(result?.message ?? '已打开网页登录窗口')
+        } catch (loginError) {
+          setError(loginError.message)
+        }
+      }, [])
+      const cancelWebLogin = useCallback(async () => {
+        try {
+          const result = await request('/browser-login/cancel', { method: 'POST' })
+          setWebLogin(result)
+          setNotice('已取消网页登录')
+        } catch (cancelError) {
+          setError(cancelError.message)
+        }
+      }, [])
       const accountAction = useCallback((action, payload, success) => run(`account:${action}`, () => request('/accounts', {
         method: 'POST',
         body: { action, ...payload },
@@ -226,6 +271,7 @@ window.__ModuleLoader__.load({
       const activeAccount = accounts.find((account) => account.active) ?? enabledAccounts[0] ?? accounts[0]
       const checkedAccounts = enabledAccounts.filter((account) => account.checkin?.ok && account.checkin?.day === today)
       const allChecked = enabledAccounts.length > 0 && checkedAccounts.length === enabledAccounts.length
+      const webLoginRunning = webLogin?.status === 'starting' || webLogin?.status === 'waiting'
       const configured = Boolean(data?.configured) && accounts.length > 0
       const preferredModel = quota?.preferredModel || data?.config?.preferredModel || 'SCNet-Max'
       const preferredBalance = quota?.preferredModelBalance ?? 0
@@ -302,8 +348,9 @@ window.__ModuleLoader__.load({
               h('div', { style: styles.muted }, '每个账号独立保存 Key；配置 Cookie + Token 后可分别读取额度和签到。'),
             ),
             h('div', { style: styles.split },
-              h(Button, { onClick: importKey, disabled: busy !== '' }, busy === 'import' ? '读取中…' : '导入本机账号'),
-              h(Button, { primary: true, onClick: checkin, disabled: busy !== '' }, busy === 'checkin' ? '签到中…' : '全部签到'),
+              h(Button, { onClick: importKey, disabled: busy !== '' || webLoginRunning }, busy === 'import' ? '读取中…' : '导入本机账号'),
+              h(Button, { onClick: startWebLogin, disabled: busy !== '' || webLoginRunning }, webLoginRunning ? '等待登录…' : '网页登录'),
+              h(Button, { primary: true, onClick: checkin, disabled: busy !== '' || webLoginRunning }, busy === 'checkin' ? '签到中…' : '全部签到'),
             ),
           ),
 
@@ -317,8 +364,18 @@ window.__ModuleLoader__.load({
             h('span', { style: styles.muted }, data?.config?.accountPool ? '额度快到期优先，失败自动换号' : '关闭后不自动切换'),
           ),
 
+          webLogin && webLogin.status !== 'idle'
+            ? h('div', { style: { ...styles.box, padding: '9px 11px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' } },
+              h('div', null,
+                h('div', { style: { fontWeight: 600 } }, webLogin.message || '网页登录'),
+                h('div', { style: styles.muted }, `${webLogin.browser ? `${webLogin.browser} 独立登录窗口` : '浏览器'} · 登录完成后自动添加账号`),
+              ),
+              webLoginRunning ? h(Button, { onClick: cancelWebLogin }, '取消登录') : null,
+            )
+            : null,
+
           accounts.length === 0
-            ? h('div', { style: styles.muted }, '还没有账号。点击「导入本机账号」，或在下面粘贴 Key 添加。')
+            ? h('div', { style: styles.muted }, '还没有账号。点击「网页登录」或「导入本机账号」，也可以在下面粘贴 Key 添加。')
             : h('div', { style: styles.table }, accounts.map((account) => h('div', {
               key: account.id,
               style: { ...styles.box, padding: '10px 12px', display: 'grid', gap: '6px' },

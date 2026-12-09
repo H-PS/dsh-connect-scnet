@@ -71,7 +71,7 @@ test('settings card renders the account pool state', async () => {
     quota: { preferredModel: 'SCNet-Max', preferredModelBalance: 123, credits: [{ resourceId: 'SCNet-Max', balance: 123, expireTime: '2026-12-16 00:00:00' }], daily: { claimed: true } },
     client: { running: true, pid: 1, exe: 'C:\\scnet.exe', cliExists: true, exeExists: true },
   }
-  const values = [payload, false, '', '', '', '', '', '', '', false, false, 'C:\\scnet.exe']
+  const values = [payload, false, '', '', '', '', '', '', '', false, false, 'C:\\scnet.exe', { status: 'waiting', message: '请在弹出的浏览器中登录 SCNet', browser: 'Microsoft Edge' }]
   let index = 0
   const react = {
     createElement: (type, props, ...children) => ({ type, props, children }),
