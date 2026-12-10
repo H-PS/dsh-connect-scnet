@@ -118,6 +118,10 @@ test('plugin apply registers provider, route and disposes cleanly', async () => 
   const webLogin = await call('GET', '/browser-login')
   assert.equal(webLogin.status, 'idle')
 
+  const badLogin = await call('POST', '/browser-login', { accountId: 'missing' })
+  assert.equal(badLogin.ok, false)
+  assert.match(badLogin.error, /账号不存在/)
+
   const removed = await call('POST', '/accounts', { action: 'remove', id: second.account.id })
   assert.equal(removed.config.accounts.length, 1)
 

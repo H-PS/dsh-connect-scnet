@@ -9,13 +9,12 @@
  */
 
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 
 import Schema from '@deepseek-ai/schemastery'
 
 import { ScnetAdapter } from './lib/adapter.js'
-import { BrowserLoginSession } from './lib/browser-login.js'
+import { BrowserLoginSession, profileDirForAccount } from './lib/browser-login.js'
 import { ScnetBridge, clientCliPath, findClientExe, readRuntime } from './lib/bridge.js'
 import { ScnetConsole } from './lib/console.js'
 import {
@@ -539,29 +538,79 @@ export function apply(ctx, config = {}) {
     browser: '',
   }
 
-  const startWebLogin = async () => {
+  const browserProfileRoot = path.join(path.dirname(CONFIG_PATH), 'scnet-browser-profiles')
+
+  // The profile is only a browser cache; cookies are saved in the account.
+  // Moving it is convenient, never required for correctness.
+  const moveProfileDir = (from, to) => {
+    try {
+      if (!from || !to || from === to || !fs.existsSync(from)) return
+      if (fs.existsSync(to)) {
+        fs.rmSync(from, { recursive: true, force: true })
+        return
+      }
+      fs.mkdirSync(path.dirname(to), { recursive: true })
+      fs.renameSync(from, to)
+    } catch {
+      // Leave the pending profile in place; the next login will simply ask again.
+    }
+  }
+
+  const startWebLogin = async (accountId = '') => {
     if (browserLogin?.isRunning()) return webLoginStatus()
-    browserLogin = new BrowserLoginSession({
-      profileDir: path.join(os.homedir(), '.dsh', 'scnet-browser-profile'),
-      config: current,
-    })
-    const started = await browserLogin.start()
-    void browserLogin.wait().then((result) => {
-      if (!result.ok) return
-      try {
-        addAccount({
+    const targetId = String(accountId ?? '').trim()
+    const target = targetId === '' ? undefined : accountById(current, targetId)
+    if (targetId !== '' && target === undefined) throw new Error('账号不存在')
+    const profileDir = target === undefined
+      ? path.join(browserProfileRoot, `pending-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`)
+      : profileDirForAccount(browserProfileRoot, target.id, target.label)
+    let login
+    const saveAccount = async (result) => {
+      if (target !== undefined) {
+        const latest = accountById(current, target.id)
+        if (latest === undefined) throw new Error('账号已被删除')
+        if (latest.accountId && result.accountId && latest.accountId !== result.accountId) {
+          throw new Error('登录到了另一个 SCNet 账号，未覆盖原账号')
+        }
+        updateAccount(latest.id, {
           apiKey: result.key,
-          label: result.label,
-          accountId: result.accountId,
+          accountId: result.accountId || latest.accountId,
           consoleCookie: result.cookie,
           consoleToken: result.token,
         })
-        void refreshPoolQuotas({ force: true }).catch(() => {})
-      } catch (error) {
-        browserLogin.fail(`网页登录成功，但保存账号失败：${redactMessage(error instanceof Error ? error.message : String(error))}`, true)
+        clearAccountProbe(latest.id, { clearQuota: true })
+        quotaCache.delete(latest.id)
+        login.successMessage = `已更新 ${latest.label} 的控制台会话`
+        return
       }
+      const added = addAccount({
+        apiKey: result.key,
+        label: result.label,
+        accountId: result.accountId,
+        consoleCookie: result.cookie,
+        consoleToken: result.token,
+      })
+      login.savedAccountId = added.account?.id || ''
+      login.successMessage = `已添加 ${added.account?.label ?? '账号'}`
+    }
+    login = new BrowserLoginSession({
+      profileDir,
+      config: current,
+      accountId: target?.id ?? '',
+      accountLabel: target?.label ?? '',
+      saveAccount,
+    })
+    browserLogin = login
+    const started = await login.start()
+    void login.wait().then((result) => {
+      if (!result.ok) return
+      if (target === undefined) {
+        const destination = profileDirForAccount(browserProfileRoot, login.savedAccountId || accountIdForKey(result.key))
+        moveProfileDir(profileDir, destination)
+      }
+      void refreshPoolQuotas({ force: true }).catch(() => {})
     }).catch((error) => {
-      browserLogin.fail(`网页登录失败：${redactMessage(error instanceof Error ? error.message : String(error))}`, true)
+      login.fail(`网页登录失败：${redactMessage(error instanceof Error ? error.message : String(error))}`, true)
     })
     return started
   }
@@ -669,6 +718,7 @@ export function apply(ctx, config = {}) {
     return accountList().map((account) => {
       const row = ranked.get(account.id)
       const entry = state.accountStates?.[account.id] ?? {}
+      const quotaError = String(entry.lastQuotaError ?? '')
       return {
         ...publicAccount(account, maskSecret),
         active: account.id === activeAccountId,
@@ -676,6 +726,8 @@ export function apply(ctx, config = {}) {
         probe: probeSummary(row?.probe ?? entry),
         excludedBy: account.enabled === false ? 'disabled' : row?.excludedBy ?? '',
         quota: publicQuota(quotaCache.get(account.id)?.quota ?? entry.lastQuota ?? null),
+        sessionExpired: account.consoleCookie !== '' && /未登录|登录.*(?:失效|过期)|401|SESSION/i.test(quotaError),
+        sessionError: redactMessage(quotaError),
         checkin: {
           day: entry.lastCheckinDay ?? '',
           ok: entry.lastCheckinOk === true,
@@ -874,7 +926,8 @@ export function apply(ctx, config = {}) {
       return
     }
     if (req.method === 'POST' && suffix === '/browser-login') {
-      json(res, 200, { ok: true, ...await startWebLogin() })
+      const body = await readJsonBody(req)
+      json(res, 200, { ok: true, ...await startWebLogin(body.accountId) })
       return
     }
     if (req.method === 'POST' && suffix === '/browser-login/cancel') {

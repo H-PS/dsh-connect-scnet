@@ -96,8 +96,9 @@ dsh plugin --profile desktop add "link:E:/work/dsh-connect-scnet"
 - 遇到 401/403（Key 失效）、402（额度耗尽）、429（限流）、5xx 或网络错误，标记当前账号并尝试下一个；
 - 400 等请求体错误不切换账号，避免把同一份错误请求发给所有账号；
 - 流式响应开始后不会重试，避免把已经输出的内容重复拼接；
-- 每个账号也可以点「网页登录」：会打开独立的 Edge/Chrome 登录窗口，在官网登录后自动读取该账号现有 API Key、控制台 Cookie 和 Token；不读取日常浏览器的密码或 Cookie，也不会创建或重置官网 Key。
-- 网页登录资料保存在 `~/.dsh/scnet-browser-profile`，可重复用于下一次网页登录。
+- 每个账号行有独立的「重新登录」：会打开该账号自己的 Edge/Chrome profile，在官网登录后只更新这一条账号的 API Key、控制台 Cookie 和 Token；不会覆盖其他账号。
+- 顶部「网页登录新账号」用于添加新账号；登录成功后 profile 会从临时的 `pending-*` 目录迁到账号 id 目录。
+- 网页登录资料保存在 `~/.dsh/scnet-browser-profiles/<账号 id>`，每个账号互相隔离；旧的共享 `~/.dsh/scnet-browser-profile` 不再使用，升级后需要各账号重新登录一次。
 - 关闭「自动轮换」后，只使用「当前账号」，适合手动指定小号或排查问题。
 - 免费额度卡片只显示当前账号的额度；账号池列表不再逐个显示每个账号的余额，切换账号后再看上方卡片。
 - 账号被标记为「凭据失效 / 额度用尽」后会暂停使用；修好 Key 或充值后点该账号的「重试」清除失败状态。
@@ -159,7 +160,7 @@ POST https://www.scnet.cn/acx/market/coupon/claim-and-redeem
 - 控制台 Cookie/JWT 仅在本机内存与用户配置文件里使用，不上传。
 - 所有 HTTP 响应只返回掩码：API Key、Cookie、Token 不出现在设置页接口或状态接口里；真实 `accountId` 也按掩码返回。错误提示和状态里的上游报错会先脱敏。
 - `%USERPROFILE%\.dsh\.scnet-connect.json` 是本机明文凭据文件，**不要提交、截图或发给别人**；只应在自己的用户目录里由插件读写。
-- 网页登录使用独立 profile `%USERPROFILE%\.dsh\scnet-browser-profile`，里面是登录 Cookie；不用时可以直接删除该目录，不影响已保存的 Key。
+- 网页登录使用每个账号独立的 profile `%USERPROFILE%\.dsh\scnet-browser-profiles\<账号 id>`，里面是登录 Cookie；不用时可以直接删除对应目录，不影响已保存的 Key 或其他账号。
 - 插件不修改 SCNet 客户端文件，只通过其官方 CLI 和渲染层 store 操作。
 
 ## 开发

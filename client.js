@@ -222,11 +222,14 @@ window.__ModuleLoader__.load({
         return result?.mode === 'off' ? '自动签到已关闭' : '签到完成'
       }), [run])
       const importKey = useCallback(() => run('import', () => request('/import-key', { method: 'POST' }), (result) => `已导入账号 ${result?.name ?? '本机账号'}`), [run])
-      const startWebLogin = useCallback(async () => {
+      const startWebLogin = useCallback(async (accountId = '') => {
         setError('')
         setNotice('')
         try {
-          const result = await request('/browser-login', { method: 'POST' })
+          const result = await request('/browser-login', {
+            method: 'POST',
+            body: accountId ? { accountId } : {},
+          })
           setWebLogin(result)
           setNotice(result?.message ?? '已打开网页登录窗口')
         } catch (loginError) {
@@ -345,11 +348,11 @@ window.__ModuleLoader__.load({
           h('div', { style: styles.row },
             h('div', null,
               h('div', { style: styles.label }, '多账号池'),
-              h('div', { style: styles.muted }, '每个账号独立保存 Key；额度只显示当前账号，切换账号后再查看，不在列表里逐个展开。'),
+              h('div', { style: styles.muted }, '每个账号独立保存 Key 和网页登录 profile；额度只显示当前账号，切换账号后再查看，不在列表里逐个展开。'),
             ),
             h('div', { style: styles.split },
               h(Button, { onClick: importKey, disabled: busy !== '' || webLoginRunning }, busy === 'import' ? '读取中…' : '导入本机账号'),
-              h(Button, { onClick: startWebLogin, disabled: busy !== '' || webLoginRunning }, webLoginRunning ? '等待登录…' : '网页登录'),
+              h(Button, { onClick: () => startWebLogin(), disabled: busy !== '' || webLoginRunning }, webLoginRunning ? '等待登录…' : '网页登录新账号'),
               h(Button, { primary: true, onClick: checkin, disabled: busy !== '' || webLoginRunning }, busy === 'checkin' ? '签到中…' : '全部签到'),
             ),
           ),
@@ -368,14 +371,14 @@ window.__ModuleLoader__.load({
             ? h('div', { style: { ...styles.box, padding: '9px 11px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' } },
               h('div', null,
                 h('div', { style: { fontWeight: 600 } }, webLogin.message || '网页登录'),
-                h('div', { style: styles.muted }, `${webLogin.browser ? `${webLogin.browser} 独立登录窗口` : '浏览器'} · 登录完成后自动添加账号`),
+                h('div', { style: styles.muted }, `${webLogin.browser ? `${webLogin.browser} 独立登录窗口` : '浏览器'} · ${webLogin.accountLabel ? `正在更新 ${webLogin.accountLabel}` : '登录完成后自动添加账号'}`),
               ),
               webLoginRunning ? h(Button, { onClick: cancelWebLogin }, '取消登录') : null,
             )
             : null,
 
           accounts.length === 0
-            ? h('div', { style: styles.muted }, '还没有账号。点击「网页登录」或「导入本机账号」，也可以在下面粘贴 Key 添加。')
+            ? h('div', { style: styles.muted }, '还没有账号。点击「网页登录新账号」或「导入本机账号」，也可以在下面粘贴 Key 添加。')
             : h('div', { style: styles.table }, accounts.map((account) => h('div', {
               key: account.id,
               style: { ...styles.box, padding: '10px 12px', display: 'grid', gap: '6px' },
@@ -386,7 +389,7 @@ window.__ModuleLoader__.load({
                     `${account.label}${account.active ? ' · 当前' : ''}${account.enabled === false ? ' · 已停用' : ''}`,
                   ),
                   h('div', { style: styles.muted },
-                    `${account.apiKeyMasked || '未保存 Key'} · ${account.probe?.label ?? '未测试'}${account.hasConsoleSession ? ' · 有控制台会话' : ''}`,
+                    `${account.apiKeyMasked || '未保存 Key'} · ${account.probe?.label ?? '未测试'}${account.hasConsoleSession ? (account.sessionExpired ? ' · 控制台会话已过期' : ' · 有控制台会话') : ''}`,
                   ),
                   account.checkin?.error ? h('div', { style: { ...styles.error, marginTop: '5px', padding: '5px 8px' } }, account.checkin.error) : null,
                 ),
@@ -403,6 +406,10 @@ window.__ModuleLoader__.load({
                     onClick: () => accountAction('select', { id: account.id }, () => `已切换到 ${account.label}`),
                     disabled: busy !== '',
                   }, '使用'),
+                  h(Button, {
+                    onClick: () => startWebLogin(account.id),
+                    disabled: busy !== '' || webLoginRunning,
+                  }, webLoginRunning && webLogin?.accountId === account.id ? '登录中…' : '重新登录'),
                   h(Button, {
                     onClick: () => accountAction('reset', { id: account.id }, () => '已清除失败状态，下次请求会重新尝试'),
                     disabled: busy !== '',
