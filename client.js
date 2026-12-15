@@ -389,8 +389,15 @@ window.__ModuleLoader__.load({
                     `${account.label}${account.active ? ' · 当前' : ''}${account.enabled === false ? ' · 已停用' : ''}`,
                   ),
                   h('div', { style: styles.muted },
-                    `${account.apiKeyMasked || '未保存 Key'} · ${account.probe?.label ?? '未测试'}${account.hasConsoleSession ? (account.sessionExpired ? ' · 控制台会话已过期' : ' · 有控制台会话') : ''}`,
+                    `${account.apiKeyMasked || '未保存 Key'} · ${account.probe?.label ?? '未测试'}${account.hasConsoleSession
+                      ? account.sessionExpired
+                        ? (account.session?.renewable ? ' · 会话已过期，下次刷新自动从客户端续登' : ' · 控制台会话已过期，需重新登录一次')
+                        : ' · 有控制台会话'
+                      : ''}`,
                   ),
+                  account.session?.renewError
+                    ? h('div', { style: styles.muted }, `自动续登未成功：${account.session.renewError}`)
+                    : null,
                   account.checkin?.error ? h('div', { style: { ...styles.error, marginTop: '5px', padding: '5px 8px' } }, account.checkin.error) : null,
                 ),
                 h('div', { style: styles.split },

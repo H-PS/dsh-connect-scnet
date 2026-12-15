@@ -108,6 +108,10 @@ test('plugin apply registers provider, route and disposes cleanly', async () => 
   assert.equal(status.accounts.length, 2)
   assert.equal(status.accounts[0].apiKey, undefined)
   assert.equal(status.configured, true)
+  // Two enabled accounts and no proven client match: renewal has no target,
+  // and the card must say so instead of promising a capture.
+  assert.equal(status.accounts[0].session.renewable, false)
+  assert.equal(status.accounts[0].session.renewedAt, 0)
 
   const selected = await call('POST', '/accounts', { action: 'select', id: second.account.id })
   assert.equal(selected.config.activeAccountId, second.account.id)

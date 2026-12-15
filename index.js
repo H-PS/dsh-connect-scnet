@@ -1,11 +1,13 @@
 /**
  * dsh-connect-scnet — SCNet provider plus daily 30M-token check-in.
  *
- * The provider half is a plain OpenAI-compatible adapter. The quota half
- * prefers the installed SCNet desktop client: the client already owns a
- * refreshed login, and its renderer stores expose the same claim and credit
- * methods the official UI calls. A console-cookie fallback keeps the feature
- * usable when the client is closed.
+ * The provider half is a plain OpenAI-compatible adapter. The quota half reads
+ * the console when it has a session and otherwise reads the installed SCNet
+ * client, whose renderer stores expose the same claim and credit methods the
+ * official UI calls. A console session cannot be refreshed — SCNet issues no
+ * refresh token — so an expired cookie is re-read from the client's live
+ * session instead of being reused, and a client-owned account falls back to
+ * client data when the console refuses it.
  */
 
 import fs from 'node:fs'
@@ -43,12 +45,15 @@ import {
   todayKey,
 } from './lib/config.js'
 import { json, readJsonBody, safeHandler } from './lib/http.js'
+import { isClientAccount, isSessionError } from './lib/session.js'
 
 const NS = 'dsh-connect-scnet'
 const BASE_PATH = `/plugins/${NS}`
 const QUOTA_CACHE_MS = 60_000
 const CHECKIN_TICK_MS = 5 * 60_000
 const STARTUP_DELAY_MS = 6_000
+/** One client capture per this window is enough; a dead client must not relaunch in a loop. */
+const RENEW_COOLDOWN_MS = 10 * 60_000
 
 /**
  * The plugin schema gives the host a settings namespace. DSH's model picker
@@ -95,6 +100,8 @@ export function apply(ctx, config = {}) {
   let timer
   let startupTimer
   const quotaCache = new Map()
+  const renewals = new Map()
+  const renewFailures = new Map()
   for (const [accountId, entry] of Object.entries(state.accountStates ?? {})) {
     if (entry?.lastQuota) quotaCache.set(accountId, { at: Number(entry.lastQuotaAt) || 0, quota: entry.lastQuota })
   }
@@ -152,6 +159,91 @@ export function apply(ctx, config = {}) {
     consoleCookie: session?.cookie ?? account?.consoleCookie ?? current.consoleCookie,
     consoleToken: session?.token ?? account?.consoleToken ?? current.consoleToken,
   })
+
+  /**
+   * The client owns one signed-in account. Say whether this row is it: an
+   * explicit match is authoritative, and before any capture proved one, a
+   * single enabled account is the only possible candidate.
+   */
+  const clientAccount = (account) => isClientAccount(account, {
+    clientAccountId: state.clientAccountId,
+    enabledCount: enabledAccounts(current).length,
+  })
+
+  /**
+   * Re-read the console session from the running client. This is the only
+   * renewal SCNet offers: there is no refresh token, so an expired cookie can
+   * never be exchanged for a new one — a live client session is the source.
+   * Returns false (never throws) so a caller can fall back to client data.
+   */
+  const renewConsoleSession = async (account, { reason = 'expired' } = {}) => {
+    if (account === undefined || account === null) return false
+    if (!clientAccount(account)) return false
+    const running = renewals.get(account.id)
+    if (running !== undefined) return running
+    if (Date.now() - (renewFailures.get(account.id) ?? 0) < RENEW_COOLDOWN_MS) return false
+    const task = (async () => {
+      let session
+      try {
+        session = await getBridge().captureSession()
+      } catch (error) {
+        renewFailures.set(account.id, Date.now())
+        state = saveState({
+          lastSessionRenewAt: Date.now(),
+          lastSessionRenewError: redactMessage(error instanceof Error ? error.message : String(error)),
+        })
+        return false
+      }
+      const probe = new ScnetConsole({ ...current, consoleCookie: session.cookie, consoleToken: session.token })
+      const resolved = await probe.resolveAccountId().catch(() => '')
+      if (account.accountId !== '' && resolved !== '' && resolved !== account.accountId) {
+        renewFailures.set(account.id, Date.now())
+        state = saveState({
+          lastSessionRenewAt: Date.now(),
+          lastSessionRenewError: '客户端当前登录的是另一个 SCNet 账号，未覆盖本账号会话',
+        })
+        return false
+      }
+      updateAccount(account.id, {
+        consoleCookie: session.cookie,
+        consoleToken: session.token,
+        accountId: resolved || account.accountId,
+      })
+      clearAccountProbe(account.id)
+      quotaCache.delete(account.id)
+      renewFailures.delete(account.id)
+      state = saveState({
+        clientAccountId: account.id,
+        lastSessionRenewAt: Date.now(),
+        lastSessionRenewError: '',
+        lastSessionSource: 'client',
+      })
+      ctx.logger?.info?.(`[${NS}] renewed the console session from the client (${reason})`)
+      return true
+    })()
+    renewals.set(account.id, task)
+    try {
+      return await task
+    } finally {
+      renewals.delete(account.id)
+    }
+  }
+
+  /**
+   * Run one console call; on an authentication failure, renew once from the
+   * client and retry with the fresh row. Non-auth failures pass through, so a
+   * malformed request never costs a client launch.
+   */
+  const withConsoleRenewal = async (account, run) => {
+    try {
+      return await run(account)
+    } catch (error) {
+      if (!isSessionError(error)) throw error
+      const renewed = await renewConsoleSession(account, { reason: 'auth' })
+      if (!renewed) throw error
+      return await run(accountById(current, account.id) ?? account)
+    }
+  }
 
   const rememberError = (error) => {
     const message = redactMessage(error instanceof Error ? error.message : String(error))
@@ -242,26 +334,35 @@ export function apply(ctx, config = {}) {
   const refreshAccountQuota = async (account, { force = false, allowClient = true } = {}) => {
     const cached = quotaCache.get(account.id)
     if (!force && cached !== undefined && Date.now() - cached.at < QUOTA_CACHE_MS) return cached.quota
-    try {
-      const snapshot = account.consoleCookie !== '' && account.consoleToken !== ''
-        ? await readConsoleQuota(account)
-        : (allowClient && (account.id === 'legacy' || account.id === state.clientAccountId)
-            ? quotaSnapshot(await getBridge().quota({ allowLaunch: current.autoLaunchClient }), account)
-            : undefined)
-      if (snapshot === undefined) {
-        throw new Error('该账号未配置控制台 Cookie + Token，无法读取额度')
+    let failure
+    if (account.consoleCookie !== '' && account.consoleToken !== '') {
+      try {
+        const snapshot = await withConsoleRenewal(account, (row) => readConsoleQuota(row))
+        rememberQuota(account, snapshot)
+        return snapshot
+      } catch (error) {
+        failure = error
       }
-      rememberQuota(account, snapshot)
-      return snapshot
-    } catch (error) {
-      const message = redactMessage(error instanceof Error ? error.message : String(error))
-      const previous = state.accountStates?.[account.id] ?? {}
-      state = saveState({
-        accountStates: { [account.id]: { ...previous, lastQuotaError: message } },
-        lastError: message,
-      })
-      throw error
     }
+    if (allowClient && clientAccount(account)) {
+      // The client already holds a signed-in session, so a dead console cookie
+      // costs an accurate reading rather than the whole panel.
+      try {
+        const snapshot = quotaSnapshot(await getBridge().quota({ allowLaunch: current.autoLaunchClient }), account)
+        rememberQuota(account, snapshot)
+        return snapshot
+      } catch (error) {
+        if (failure === undefined) failure = error
+      }
+    }
+    const error = failure ?? new Error('该账号未配置控制台 Cookie + Token，无法读取额度')
+    const message = redactMessage(error instanceof Error ? error.message : String(error))
+    const previous = state.accountStates?.[account.id] ?? {}
+    state = saveState({
+      accountStates: { [account.id]: { ...previous, lastQuotaError: message } },
+      lastError: message,
+    })
+    throw error
   }
 
   const refreshQuota = async ({ force = false } = {}) => {
@@ -365,12 +466,19 @@ export function apply(ctx, config = {}) {
     let cookieError
     if (account.consoleCookie !== '' && account.consoleToken !== '') {
       try {
-        return await cookieCheckin(account)
+        const result = await withConsoleRenewal(account, (row) => cookieCheckin(row))
+        if (result?.ok === false && isSessionError(result.error)) {
+          // The claim endpoint can answer 401 inside a 200 envelope; that never
+          // throws, so it needs the same renewal as a bare 401.
+          const renewed = await renewConsoleSession(account, { reason: 'checkin' })
+          if (renewed) return await cookieCheckin(accountById(current, account.id) ?? account)
+        }
+        return result
       } catch (error) {
         cookieError = error
       }
     }
-    if (current.checkinMode === 'client' && (account.id === 'legacy' || account.id === state.clientAccountId)) {
+    if (current.checkinMode === 'client' && clientAccount(account)) {
       try {
         return await clientCheckin({ allowLaunch: current.autoLaunchClient })
       } catch (bridgeError) {
@@ -719,6 +827,9 @@ export function apply(ctx, config = {}) {
       const row = ranked.get(account.id)
       const entry = state.accountStates?.[account.id] ?? {}
       const quotaError = String(entry.lastQuotaError ?? '')
+      const checkinError = String(entry.lastCheckinError ?? '')
+      const sessionExpired = account.consoleCookie !== ''
+        && (isSessionError({ status: 0, message: quotaError }) || isSessionError({ status: 0, message: checkinError }))
       return {
         ...publicAccount(account, maskSecret),
         active: account.id === activeAccountId,
@@ -726,8 +837,13 @@ export function apply(ctx, config = {}) {
         probe: probeSummary(row?.probe ?? entry),
         excludedBy: account.enabled === false ? 'disabled' : row?.excludedBy ?? '',
         quota: publicQuota(quotaCache.get(account.id)?.quota ?? entry.lastQuota ?? null),
-        sessionExpired: account.consoleCookie !== '' && /未登录|登录.*(?:失效|过期)|401|SESSION/i.test(quotaError),
-        sessionError: redactMessage(quotaError),
+        sessionExpired,
+        sessionError: redactMessage(quotaError || checkinError),
+        session: {
+          renewable: clientAccount(account),
+          renewedAt: Number(state.lastSessionRenewAt) || 0,
+          renewError: redactMessage(state.lastSessionRenewError ?? ''),
+        },
         checkin: {
           day: entry.lastCheckinDay ?? '',
           ok: entry.lastCheckinOk === true,
@@ -773,6 +889,8 @@ export function apply(ctx, config = {}) {
         lastCheckinOk: state.lastCheckinOk,
         lastCheckinResult: state.lastCheckinResult,
         lastError: redactMessage(state.lastError),
+        lastSessionRenewAt: Number(state.lastSessionRenewAt) || 0,
+        lastSessionRenewError: redactMessage(state.lastSessionRenewError ?? ''),
         today: todayKey(),
       },
       quota: publicQuota(quotaResult),
