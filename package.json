@@ -1,13 +1,14 @@
 {
   "name": "dsh-connect-scnet",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "displayName": "DSH Connect SCNet",
   "description": "把超算互联网（SCNet）接入 DeepSeek Harness：OpenAI 兼容模型、每日 3000 万 Tokens 自动签到、额度看板。",
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": "^22.19.0 || >=24.0.0"
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": "^0.2.2-rc.5 || ^0.3.0-rc.1"
   },
   "main": "index.js",
   "exports": {
@@ -37,8 +38,7 @@
       "platform": "web",
       "inject": [
         "@deepseek-ai/dsh-client-ui-settings",
-        "@deepseek-ai/dsh-client-ui-slots",
-        "@deepseek-ai/dsh-client-ui-settings-plugins"
+        "@deepseek-ai/dsh-client-ui-slots"
       ]
     }
   },

@@ -945,10 +945,18 @@ export function apply(ctx, config = {}) {
     json(res, 404, { ok: false, error: 'not found' })
   }
 
+  // `auth` is declared explicitly: DSH 0.3 defaults an undeclared route to
+  // `"required"`, and a panel `fetch` that arrives without the Host credential
+  // (not every carrier forwards it) is then answered 401, which made the card
+  // look broken. The route already refuses anything but a loopback peer and
+  // only exposes redacted account and quota facts, so `anonymous` matches the
+  // reach the settings card has: the app around it stays behind the carrier's
+  // own authentication.
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: BASE_PATH,
     handler: safeHandler(route),
+    auth: 'anonymous',
   }))
 
   startupTimer = setTimeout(() => {

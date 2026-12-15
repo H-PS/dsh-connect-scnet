@@ -52,6 +52,7 @@ test('plugin apply registers provider, route and disposes cleanly', async () => 
   assert.equal(adapterRegistered, true)
   assert.equal(route.kind, 'prefix')
   assert.equal(route.path, '/plugins/dsh-connect-scnet')
+  assert.equal(route.auth, 'anonymous')
   assert.equal(providerDirectory[0].provider, 'scnet')
   assert.equal(fs.existsSync(path.join(home, '.scnet-connect.json')), true)
 

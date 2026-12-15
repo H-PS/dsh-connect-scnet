@@ -22,7 +22,7 @@
 ## 环境要求
 
 - Windows（SCNet 桌面客户端目前只有 Windows 版）。
-- DSH 0.2.x。
+- DSH `0.2.2-rc.5` 起，含 `0.3.0-rc.2`（已在 rc.2 桌面端验证；`engines.dsh` 声明为 `^0.2.2-rc.5 || ^0.3.0-rc.1`）。
 - Node.js 22.19+ 或 24+（DSH 自带运行时即可）。
 - 已安装并登录 SCNet 桌面客户端（默认路径 `D:\scn\scnet-client\计算服务.exe`，可在插件高级设置里改）。
 
